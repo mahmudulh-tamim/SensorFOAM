@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sensorfoam"
+version = "0.1.0"
+description = "Simple, read-only OpenFOAM snapshot matrix construction"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "SensorFOAM contributors" }]
+dependencies = ["numpy>=1.23", "fluidfoam", "h5py>=3.8"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
