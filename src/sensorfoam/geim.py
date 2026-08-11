@@ -9,10 +9,12 @@ selects informative measurements.  During the online phase,
 :class:`GEIMReconstructor` uses those measurements to reconstruct new columns.
 
 Observable fields determine where sensors may be placed; all fields still occur
-in every basis and reconstruction.  Point sensors evaluate scalar values,
-vector-magnitude sensors combine the three stored component blocks, and
-volume-average sensors form a local volume-weighted average.  ``True`` in every
-mask means an active, eligible cell.
+in every basis and reconstruction. Supported sensor types are point,
+vector_magnitude, volume_average, and gaussian. Point sensors evaluate scalar
+values, vector-magnitude sensors combine stored component blocks, volume-average
+sensors form a local volume-weighted average, and Gaussian sensors form a
+volume-weighted Gaussian average. True in every mask means an active, eligible
+cell.
 
 Two residual updates are available.  ``full_interpolation`` rebuilds every
 training reconstruction after each selected basis, preserving the original
@@ -70,80 +72,51 @@ def _evaluate_sensor_at_candidates(
     result: dict[str, object],
     sensor_definition: dict[str, object],
 ) -> np.ndarray:
-    """Evaluate one sensor functional at every candidate cell.
-
-    Scalar and stored-magnitude values have one row per cell. Vector components
-    are stored in [Ux | Uy | Uz] blocks. The returned array follows the order
-    of candidate_indices, so sensor selection can use its largest magnitude.
-    """
+    """Evaluate one supported sensor functional at every candidate cell."""
     number_of_cells = int(field_layout_entry["number_of_cells"])
     if sensor_type == "point":
         return field_values[candidate_indices]
-    elif sensor_type == "vector_magnitude":
+    if sensor_type == "vector_magnitude":
         if field_layout_entry["field_type"] == "vector_magnitude":
             return field_values[candidate_indices]
         ux = field_values[candidate_indices]
         uy = field_values[candidate_indices + number_of_cells]
         uz = field_values[candidate_indices + 2 * number_of_cells]
         return np.sqrt(ux**2 + uy**2 + uz**2)
-    elif sensor_type == "gaussian":
-        region = field_layout_entry["region"]
 
-        centroids = np.asarray(
-            result["mesh"][region]["centroids"]
-        )
-        volumes = np.asarray(
-            result["mesh"][region]["volumes"]
-        )
-
-        sigma = float(sensor_definition["sigma"])
-
-        measurements = np.empty(
-            candidate_indices.size,
-            dtype=float,
-        )
-
-        for position, local_cell_index in enumerate(candidate_indices):
-
-            distances = np.linalg.norm(
-                centroids - centroids[local_cell_index],
-                axis=1,
-            )
-
-            weights = np.exp(
-                -(distances**2) / (2.0 * sigma**2)
-            )
-
-            weighted_volumes = weights * volumes
-
-            measurements[position] = (
-                np.sum(field_values * weighted_volumes)
-                / np.sum(weighted_volumes)
-            )
-
-        return measurements
-
-    elif sensor_type == "volume_average":
-
-        region = field_layout_entry["region"]
-        centroids = np.asarray(result["mesh"][region]["centroids"])
-        volumes = np.asarray(result["mesh"][region]["volumes"])
-        radius = float(sensor_definition["radius"])
+    region = field_layout_entry["region"]
+    centroids = np.asarray(result["mesh"][region]["centroids"])
+    volumes = np.asarray(result["mesh"][region]["volumes"])
+    if sensor_type == "gaussian":
+        gaussian_width = float(sensor_definition["sigma"])
         measurements = np.empty(candidate_indices.size, dtype=float)
         for position, local_cell_index in enumerate(candidate_indices):
-            distances = np.linalg.norm(centroids - centroids[local_cell_index], axis=1)
-            neighborhood = distances < radius
-            neighborhood_volumes = volumes[neighborhood]
-            total_volume = np.sum(neighborhood_volumes)
-            if total_volume <= 0:
-                measurements[position] = field_values[local_cell_index]
-            else:
-                measurements[position] = np.sum(
-                    field_values[neighborhood] * neighborhood_volumes
-                ) / total_volume
+            distances = np.linalg.norm(
+                centroids - centroids[local_cell_index], axis=1
+            )
+            gaussian_weights = np.exp(
+                -(distances**2) / (2.0 * gaussian_width**2)
+            )
+            weighted_volumes = gaussian_weights * volumes
+            measurements[position] = np.sum(
+                field_values * weighted_volumes
+            ) / np.sum(weighted_volumes)
         return measurements
-    else:
-        raise ValueError(f"Unknown sensor type: {sensor_type!r}")
+
+    radius = float(sensor_definition["radius"])
+    measurements = np.empty(candidate_indices.size, dtype=float)
+    for position, local_cell_index in enumerate(candidate_indices):
+        distances = np.linalg.norm(centroids - centroids[local_cell_index], axis=1)
+        neighborhood = distances < radius
+        neighborhood_volumes = volumes[neighborhood]
+        total_volume = np.sum(neighborhood_volumes)
+        if total_volume <= 0:
+            measurements[position] = field_values[local_cell_index]
+        else:
+            measurements[position] = np.sum(
+                field_values[neighborhood] * neighborhood_volumes
+            ) / total_volume
+    return measurements
 
 
 def _evaluate_sensor_at_one_cell(
@@ -154,7 +127,11 @@ def _evaluate_sensor_at_one_cell(
     result: dict[str, object],
     sensor_definition: dict[str, object],
 ) -> float:
-    """Evaluate one stored sensor at one local cell using shared mathematics."""
+    """Evaluate one stored sensor through the candidate evaluator.
+
+    Delegation keeps training and reconstruction on the same sensor
+    functional, including Gaussian evaluation.
+    """
     measurement = _evaluate_sensor_at_candidates(
         field_values,
         np.asarray([local_cell_index], dtype=int),
@@ -177,13 +154,18 @@ class GEIMTrainer:
     Args:
         rank: Number of basis functions and measurements to select.
         observable_fields: Ordered field paths eligible for sensors.
-        sensor_definitions: Optional per-field dictionaries with ``type`` equal
-            to ``point``, ``vector_magnitude``, or ``volume_average``.  A volume
-            average also needs a positive ``radius``.
+        sensor_definitions: Optional per-field dictionaries with type equal to
+            point, vector_magnitude, volume_average, or gaussian. A volume
+            average needs a positive radius. Gaussian uses
+            {"type": "gaussian", "sigma": positive_float} and evaluates
+            m = sum(u_j w_j V_j) / sum(w_j V_j), where
+            w_j = exp(-d_j**2 / (2 sigma**2)). Gaussian currently supports
+            scalar and stored vector-magnitude fields, not raw vector components.
         norm: ``weighted_l2`` or ``linf`` for greedy field residual scores.
         residual_update: ``full_interpolation`` or ``hierarchical``.
-        apply_active_mask_to_norm: Use active cells in norm calculations.  When
-            false, masks restrict placement only, matching the paper code.
+        apply_active_mask_to_norm: Defaults to True. When True, effective active
+            masks restrict both sensor placement and greedy observable-field
+            norms. When False, masks restrict placement only.
         dead_radius: Optional positive distance excluding future candidates.
         dead_radius_scope: ``same_region`` or ``all_observable_fields``.
         row_chunk_size: Rows copied or reconstructed per disk operation.
@@ -197,7 +179,7 @@ class GEIMTrainer:
         sensor_definitions: dict[str, dict[str, object]] | None = None,
         norm: str = "weighted_l2",
         residual_update: str = "full_interpolation",
-        apply_active_mask_to_norm: bool = False,
+        apply_active_mask_to_norm: bool = True,
         dead_radius: float | None = None,
         dead_radius_scope: str = "same_region",
         row_chunk_size: int = 65_536,
@@ -449,7 +431,7 @@ class GEIMTrainer:
         """Check the small result-dictionary contract GEIM actually consumes."""
         required = {
             "storage", "matrix", "hdf5_path", "shape", "snapshot_ids",
-            "field_layout", "mesh", "volume_weights", "region_masks",
+            "field_layout", "mesh", "volume_weights", "region_masks", "field_masks",
             "snapshot_mask",
         }
         missing = required - set(result)
@@ -500,7 +482,14 @@ class GEIMTrainer:
                 raise ValueError(f"{label} has no mask for field '{field_path}'.")
             if np.asarray(region_masks[region]).shape != (number_of_cells,):
                 raise ValueError(
-                    f"{label} mask for field '{field_path}' must have shape "
+                    f"{label} region mask for field '{field_path}' must have shape "
+                    f"({number_of_cells},)."
+                )
+            if field_path not in result["field_masks"] or np.asarray(
+                result["field_masks"][field_path]
+            ).shape != (number_of_cells,):
+                raise ValueError(
+                    f"{label} field mask for '{field_path}' must have shape "
                     f"({number_of_cells},)."
                 )
             if region not in mesh:
@@ -531,7 +520,7 @@ class GEIMTrainer:
             sensor_type = definition.get("type")
             if sensor_type is None:
                 sensor_type = "vector_magnitude" if field_type == "vector_components" else "point"
-            if sensor_type not in {"point", "vector_magnitude", "volume_average"}:
+            if sensor_type not in {"point", "vector_magnitude", "volume_average", "gaussian"}:
                 raise ValueError(f"Sensor type for '{field_path}' is invalid: {sensor_type!r}")
             if sensor_type == "point" and field_type == "vector_components":
                 raise ValueError(f"Point sensor for '{field_path}' cannot evaluate full vector components.")
@@ -541,32 +530,46 @@ class GEIMTrainer:
                 radius = definition.get("radius")
                 if field_type not in {"scalar", "vector_magnitude"} or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
                     raise ValueError(f"Volume-average sensor for '{field_path}' needs a scalar/magnitude field and positive radius.")
+            if sensor_type == "gaussian":
+                sigma = definition.get("sigma")
+                if field_type not in {"scalar", "vector_magnitude"} or not isinstance(sigma, (int, float)) or not math.isfinite(sigma) or sigma <= 0:
+                    raise ValueError(f"Gaussian sensor for '{field_path}' needs a scalar/magnitude field and positive finite sigma.")
             definitions[field_path] = {"type": sensor_type, **definition}
         unknown = set(self.sensor_definitions) - set(self.observable_fields)
         if unknown:
             raise ValueError(f"sensor_definitions has non-observable fields: {sorted(unknown)}")
         return definitions
 
-    def _prepare_candidates(self, result: dict[str, object], layout: dict[str, dict[str, object]], supplied: dict[str, np.ndarray] | None) -> tuple[dict[str, np.ndarray], dict[str | None, np.ndarray]]:
-        """Create working candidate lists and mask copies without changing result data."""
-        masks = {region: np.asarray(mask, dtype=bool).copy() for region, mask in result["region_masks"].items()}
+    def _prepare_candidates(self, result: dict[str, object], layout: dict[str, dict[str, object]], supplied: dict[str, np.ndarray] | None) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Build candidates from copied masks keyed by field path.
+
+        Fields sharing a region can still have different sensing domains.
+        Every temporary mask is the effective region-and-field intersection,
+        so dead-radius updates never mutate builder metadata.
+        """
         candidates: dict[str, np.ndarray] = {}
+        masks: dict[str, np.ndarray] = {}
         supplied = supplied or {}
         unknown = set(supplied) - set(self.observable_fields)
         if unknown:
             raise ValueError(f"Candidate indices supplied for non-observable fields: {sorted(unknown)}")
         for field_path in self.observable_fields:
-            region = layout[field_path]["region"]
-            number_of_cells = int(layout[field_path]["number_of_cells"])
+            entry = layout[field_path]
+            region = entry["region"]
+            number_of_cells = int(entry["number_of_cells"])
+            masks[field_path] = (
+                np.asarray(result["region_masks"][region], dtype=bool)
+                & np.asarray(result["field_masks"][field_path], dtype=bool)
+            ).copy()
             if field_path in supplied:
                 values = np.asarray(supplied[field_path])
                 if values.ndim != 1 or not np.issubdtype(values.dtype, np.integer):
                     raise ValueError(f"Candidate indices for '{field_path}' must be a one-dimensional integer array.")
                 if len(np.unique(values)) != len(values) or np.any(values < 0) or np.any(values >= number_of_cells):
                     raise ValueError(f"Candidate indices for '{field_path}' contain duplicates or out-of-range cells.")
-                values = values[masks[region][values]]
+                values = values[masks[field_path][values]]
             else:
-                values = np.flatnonzero(masks[region])
+                values = np.flatnonzero(masks[field_path])
             if values.size == 0:
                 raise ValueError(f"Observable field '{field_path}' has no active candidate cells.")
             candidates[field_path] = values.astype(int, copy=False)
@@ -590,7 +593,7 @@ class GEIMTrainer:
         matrix: Any,
         result: dict[str, object],
         layout: dict[str, dict[str, object]],
-        masks: dict[str | None, np.ndarray],
+        masks: dict[str, np.ndarray],
     ) -> np.ndarray:
         """Calculate observable-field norms for every snapshot column.
 
@@ -607,7 +610,7 @@ class GEIMTrainer:
             field = layout[field_path]
             start, stop = int(field["start"]), int(field["stop"])
             weights = np.asarray(result["volume_weights"])[start:stop]
-            active = masks[field["region"]]
+            active = masks[field_path]
             if field["field_type"] == "vector_components":
                 active = np.tile(active, 3)
             # No active cells means no active physical domain.  Assign zero
@@ -737,7 +740,7 @@ class GEIMTrainer:
                     coefficient * basis[start:stop, basis_index]
                 )
 
-    def _apply_dead_radius(self, candidates: dict[str, np.ndarray], masks: dict[str | None, np.ndarray], layout: dict[str, dict[str, object]], result: dict[str, object], selected_path: str, coordinate: np.ndarray) -> None:
+    def _apply_dead_radius(self, candidates: dict[str, np.ndarray], masks: dict[str, np.ndarray], layout: dict[str, dict[str, object]], result: dict[str, object], selected_path: str, coordinate: np.ndarray) -> None:
         """Remove candidates near a new sensor without changing matrix values."""
         if self.dead_radius is None:
             return
@@ -750,7 +753,7 @@ class GEIMTrainer:
             keep = np.linalg.norm(centroids[candidates[path]] - coordinate, axis=1) > self.dead_radius
             candidates[path] = candidates[path][keep]
             if self.apply_active_mask_to_norm:
-                masks[region] &= np.linalg.norm(centroids - coordinate, axis=1) > self.dead_radius
+                masks[path] &= np.linalg.norm(centroids - coordinate, axis=1) > self.dead_radius
 
     def _write_model(self, file: Any, result: dict[str, object], layout: dict[str, dict[str, object]], definitions: dict[str, dict[str, object]], basis: Any, interpolation: np.ndarray, scalings: np.ndarray, field_indices: np.ndarray, snapshot_indices: np.ndarray, local_indices: np.ndarray, coordinates: np.ndarray, field_paths: list[str], snapshot_ids: list[str], sensor_types: list[str]) -> None:
         """Store portable GEIM metadata and arrays in the open permanent model file."""
@@ -771,6 +774,21 @@ class GEIMTrainer:
         h5py = _h5py()
         for name, values in {"interpolation_matrix": interpolation, "scaling_factors": scalings, "sensor_field_indices": field_indices, "sensor_snapshot_indices": snapshot_indices, "sensor_local_indices": local_indices, "sensor_coordinates": coordinates}.items():
             file.create_dataset(name, data=values)
+        # These are initial effective masks, saved before temporary dead-radius
+        # pruning, so the model records its reproducible training domain.
+        file.attrs["training_field_masks_meaning"] = (
+            "Initial effective observable-field masks before GEIM dead-radius pruning"
+        )
+        masks_group = file.create_group("training_field_masks")
+        for index, field_path in enumerate(self.observable_fields):
+            entry = layout[field_path]
+            effective_mask = (
+                np.asarray(result["region_masks"][entry["region"]], dtype=bool)
+                & np.asarray(result["field_masks"][field_path], dtype=bool)
+            )
+            dataset = masks_group.create_dataset(f"field_{index:03d}", data=effective_mask)
+            dataset.attrs["field_path"] = field_path
+            dataset.attrs["region"] = "" if entry["region"] is None else entry["region"]
         text_dtype = h5py.string_dtype()
         for name, values in {"sensor_field_paths": field_paths, "sensor_snapshot_ids": snapshot_ids, "sensor_types": sensor_types}.items():
             file.create_dataset(name, data=np.asarray(values, dtype=text_dtype))

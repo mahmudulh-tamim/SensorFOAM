@@ -90,7 +90,11 @@ class SnapshotMatrixBuilder:
     Important result keys returned by :meth:`build`:
         ``storage``, ``matrix``, ``hdf5_path``, ``shape``, ``snapshot_ids``,
         ``field_layout``, ``mesh``, ``volume_weights``, ``region_masks``,
-        and ``snapshot_mask``.
+        ``field_masks``, and ``snapshot_mask``.
+
+    Mask metadata has three domains: region_masks has one Boolean value per physical cell shared by fields in a region; field_masks has one Boolean value per physical cell specific to a field; snapshot_mask has one Boolean value per matrix row.
+
+    For each field, effective_cell_mask equals region_masks[region] AND field_masks[field_path]. The builder expands it to matrix rows when constructing snapshot_mask.
 
     Normal use:
         1. Create a manager and obtain training snapshot dictionaries.
@@ -212,8 +216,14 @@ class SnapshotMatrixBuilder:
             region: np.ones(int(mesh_data["number_of_cells"]), dtype=bool)
             for region, mesh_data in self._mesh.items()
         }
+        # Field masks also describe physical cells.  They start fully active
+        # and combine with the coarse region mask when matrix rows are masked.
+        field_masks = {
+            field_path: np.ones(int(layout["number_of_cells"]), dtype=bool)
+            for field_path, layout in field_layout.items()
+        }
         snapshot_mask = self._build_snapshot_mask(
-            region_masks, field_layout, total_degrees_of_freedom
+            region_masks, field_masks, field_layout, total_degrees_of_freedom
         )
         number_of_snapshots = len(snapshots)
         matrix_shape = (total_degrees_of_freedom, number_of_snapshots)
@@ -257,6 +267,7 @@ class SnapshotMatrixBuilder:
             "mesh": self._mesh,
             "volume_weights": volume_weights,
             "region_masks": region_masks,
+            "field_masks": field_masks,
             "snapshot_mask": snapshot_mask,
         }
 
@@ -516,17 +527,20 @@ class SnapshotMatrixBuilder:
     def _build_snapshot_mask(
         self,
         region_masks: dict[str | None, np.ndarray],
+        field_masks: dict[str, np.ndarray],
         field_layout: dict[str, dict[str, object]],
         total_degrees_of_freedom: int,
     ) -> np.ndarray:
-        """Expand region cell masks into one Boolean mask aligned with matrix rows.
+        """Build a matrix-row mask from region and field physical-cell masks.
 
-        A component vector has three consecutive blocks of cell rows, so its
-        region mask must be repeated three times. Scalars and vector magnitudes
-        have one row per cell and use one copy.
+        The region mask AND field mask produces the effective physical-cell mask,
+        which becomes the matrix-row mask. Scalars and stored vector magnitudes
+        use one copy. Vector components use np.tile(effective_cell_mask, 3)
+        because their rows are [Ux block | Uy block | Uz block].
 
         Args:
-            region_masks: Boolean one-dimensional cell masks by mesh region.
+            region_masks: Boolean one-dimensional physical-cell masks by region.
+            field_masks: Boolean one-dimensional physical-cell masks by field.
             field_layout: Matrix row ranges and field-type metadata.
             total_degrees_of_freedom: Length of the complete matrix-row mask.
 
@@ -534,20 +548,23 @@ class SnapshotMatrixBuilder:
             Boolean array with shape (total_degrees_of_freedom,).
 
         Raises:
-            ValueError: If a region mask cannot fill its field's row range.
+            ValueError: If effective physical-cell masks cannot fill field rows.
         """
         snapshot_mask = np.empty(total_degrees_of_freedom, dtype=bool)
         for field_path, layout in field_layout.items():
             region = layout["region"]
+            # Both masks operate on physical cells. True means active, so
+            # their intersection is this field's effective active cell domain.
             region_mask = region_masks[region]
+            effective_cell_mask = region_mask & field_masks[field_path]
             start = int(layout["start"])
             stop = int(layout["stop"])
 
             # Every physical cell appears once in each x, y, and z row block.
             if layout["field_type"] == "vector_components":
-                field_mask = np.tile(region_mask, 3)
+                field_mask = np.tile(effective_cell_mask, 3)
             else:
-                field_mask = region_mask
+                field_mask = effective_cell_mask
             if field_mask.size != stop - start:
                 raise ValueError(
                     f"Mask for field '{field_path}' has {field_mask.size} values; "
@@ -576,13 +593,14 @@ class SnapshotMatrixBuilder:
         Raises:
             ValueError: If result metadata or a supplied region mask is invalid.
         """
-        required_keys = {"mesh", "field_layout", "shape", "region_masks", "snapshot_mask"}
+        required_keys = {"mesh", "field_layout", "shape", "region_masks", "field_masks", "snapshot_mask"}
         missing_keys = required_keys - set(result)
         if missing_keys:
             raise ValueError(f"Result is missing mask metadata: {sorted(missing_keys)}")
 
         mesh = result["mesh"]
         existing_masks = result["region_masks"]
+        field_masks = result["field_masks"]
         field_layout = result["field_layout"]
         shape = result["shape"]
         if not isinstance(mesh, dict) or not isinstance(existing_masks, dict):
@@ -609,11 +627,72 @@ class SnapshotMatrixBuilder:
 
         total_degrees_of_freedom = int(shape[0])
         snapshot_mask = self._build_snapshot_mask(
-            updated_masks, field_layout, total_degrees_of_freedom
+            updated_masks, field_masks, field_layout, total_degrees_of_freedom
         )
         result["region_masks"] = updated_masks
         result["snapshot_mask"] = snapshot_mask
         return snapshot_mask
+
+    def mask_fields(
+        self,
+        result: dict[str, object],
+        field_masks: dict[str, np.ndarray],
+    ) -> np.ndarray:
+        """Replace field physical-cell masks and rebuild snapshot_mask.
+
+        The region mask AND field mask determines the effective physical-cell
+        mask. The builder expands that result to matrix rows; vector components
+        repeat it for [Ux block | Uy block | Uz block]. The numerical NumPy or
+        HDF5 matrix is never modified: only mask metadata changes.
+
+        Args:
+            result: Builder result with field_layout, shape, region_masks,
+                field_masks, and snapshot_mask.
+            field_masks: Replacement masks keyed by field path. Each supplied
+                mask must have shape (number_of_cells,), not
+                (number_of_rows,).
+
+        Returns:
+            Rebuilt Boolean snapshot_mask with one value per matrix row.
+
+        Raises:
+            ValueError: If metadata is invalid, a field is unknown, or a mask
+                does not match physical-cell shape.
+        """
+        required = {"field_layout", "shape", "region_masks", "field_masks", "snapshot_mask"}
+        missing = required - set(result)
+        if missing:
+            raise ValueError(f"Result is missing mask metadata: {sorted(missing)}")
+        layout = result["field_layout"]
+        existing_field_masks = result["field_masks"]
+        existing_region_masks = result["region_masks"]
+        if not isinstance(layout, dict) or not isinstance(existing_field_masks, dict):
+            raise ValueError("Result field_layout and field_masks must be dictionaries.")
+        if not isinstance(existing_region_masks, dict) or not isinstance(result["shape"], tuple):
+            raise ValueError("Result region_masks and shape are invalid.")
+        if np.asarray(result["snapshot_mask"], dtype=bool).shape != (int(result["shape"][0]),):
+            raise ValueError("Result snapshot_mask must contain one value per matrix row.")
+        missing_field_masks = set(layout) - set(existing_field_masks)
+        if missing_field_masks:
+            raise ValueError(f"Result is missing field masks: {sorted(missing_field_masks)}")
+        updated = {name: np.asarray(mask, dtype=bool).copy()
+                   for name, mask in existing_field_masks.items()}
+        for field_path, mask in field_masks.items():
+            if field_path not in layout:
+                raise ValueError(f"Unknown field for mask: {field_path!r}")
+            cells = int(layout[field_path]["number_of_cells"])
+            converted = np.asarray(mask, dtype=bool)
+            if converted.shape != (cells,):
+                raise ValueError(
+                    f"Mask for field '{field_path}' has shape {converted.shape}; "
+                    f"expected ({cells},)."
+                )
+            updated[field_path] = converted.copy()
+        result["field_masks"] = updated
+        result["snapshot_mask"] = self._build_snapshot_mask(
+            result["region_masks"], updated, layout, int(result["shape"][0])
+        )
+        return result["snapshot_mask"]
 
     def _build_in_memory(
         self,
