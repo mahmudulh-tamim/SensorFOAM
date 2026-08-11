@@ -43,13 +43,13 @@ class SnapshotManager:
             ``case_name``, ``case_path``, ``time_name``, ``time_path``, and
             ``snapshot_id`` (for example, ``case_001/0.5``).
         available_fields: Field paths from the first snapshot, such as ``p`` or
-            ``fluid/U``.
+            ``fluidRegion/U``.
         regions: Regions from the first snapshot. ``None`` means default region.
 
     Normal use:
         1. Construct the manager to profile a directory.
         2. Inspect ``snapshots`` or ``available_fields`` if useful.
-        3. Call :meth:`create_split` to get two lists of snapshot dictionaries.
+        3. Call :meth:``create_split`` to get two lists of snapshot dictionaries.
 
     Example:
         manager = SnapshotManager("/data/cases")
@@ -207,8 +207,7 @@ class SnapshotManager:
         if not self.case_names:
             # Eligible cases and snapshots are added together, so an empty case
             # list means no usable numeric times survived the selection policy.
-            hint = " Use include_zero=True to include time 0." if not self.include_zero else ""
-            raise ValueError(f"No eligible numeric time directories found.{hint}")
+            raise ValueError(f"No eligible numeric time directories found.")
 
     def _looks_like_case(self, case_path: Path) -> bool:
         """Return whether a directory has a simple OpenFOAM case indicator.
@@ -221,11 +220,11 @@ class SnapshotManager:
             case_path: Immediate child directory being considered as a case.
 
         Returns:
-            True when at least one OpenFOAM indicator is present.
+            True when one OpenFOAM indicators are present.
         """
-        if (case_path / "constant").is_dir() or (case_path / "system").is_dir():
+        if (case_path / "constant").is_dir() and (case_path / "system").is_dir():
             return True
-        return any(path.is_dir() and self._time_value(path.name) is not None for path in case_path.iterdir())
+        return False
 
     def _discover_times(self, case_path: Path) -> list[str]:
         """Return eligible numeric time names from one case in numeric order.
@@ -293,7 +292,7 @@ class SnapshotManager:
         """Return normalized default and named-region field paths from one snapshot.
 
         Default-region files are returned as p or U. Named-region files are
-        returned as fluid/p or fluid/U. Directories in a time folder are ignored
+        returned as fluidRegion/p or fluidRegion/U. Directories in a time folder are ignored
         unless the case mesh explicitly defines them as regions.
 
         Args:
