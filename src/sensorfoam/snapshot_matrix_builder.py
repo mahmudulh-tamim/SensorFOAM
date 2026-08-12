@@ -110,7 +110,7 @@ class SnapshotMatrixBuilder:
         self,
         fields: list[dict[str, str]],
         storage: str = "auto",
-        memory_limit_gb: float = 2.0,
+        memory_limit_gb: float = 100.0,
         output_directory: str | Path = "snapshot_matrices",
         dtype: object = np.float64,
         mesh_time: str = "0",

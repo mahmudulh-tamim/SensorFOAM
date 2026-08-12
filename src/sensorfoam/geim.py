@@ -119,9 +119,9 @@ def _evaluate_sensor_at_candidates(
     return measurements
 
 
-def _evaluate_sensor_at_one_cell(
+def _evaluate_one_sensor(
     field_values: np.ndarray,
-    local_cell_index: int,
+    sensor_local_cell_index: int,
     field_layout_entry: dict[str, object],
     sensor_type: str,
     result: dict[str, object],
@@ -134,7 +134,7 @@ def _evaluate_sensor_at_one_cell(
     """
     measurement = _evaluate_sensor_at_candidates(
         field_values,
-        np.asarray([local_cell_index], dtype=int),
+        np.asarray([sensor_local_cell_index], dtype=int),
         field_layout_entry,
         sensor_type,
         result,
@@ -178,7 +178,6 @@ class GEIMTrainer:
         observable_fields: list[str],
         sensor_definitions: dict[str, dict[str, object]] | None = None,
         norm: str = "weighted_l2",
-        residual_update: str = "full_interpolation",
         apply_active_mask_to_norm: bool = True,
         dead_radius: float | None = None,
         dead_radius_scope: str = "same_region",
@@ -195,8 +194,6 @@ class GEIMTrainer:
             raise ValueError("observable_fields must not contain duplicates.")
         if norm not in {"weighted_l2", "linf"}:
             raise ValueError("norm must be 'weighted_l2' or 'linf'.")
-        if residual_update not in {"full_interpolation", "hierarchical"}:
-            raise ValueError("residual_update must be 'full_interpolation' or 'hierarchical'.")
         if dead_radius is not None and (not math.isfinite(dead_radius) or dead_radius <= 0):
             raise ValueError("dead_radius must be finite and positive when supplied.")
         if dead_radius_scope not in {"same_region", "all_observable_fields"}:
@@ -209,7 +206,6 @@ class GEIMTrainer:
         self.observable_fields = list(observable_fields)
         self.sensor_definitions = {name: dict(value) for name, value in (sensor_definitions or {}).items()}
         self.norm = norm
-        self.residual_update = residual_update
         self.apply_active_mask_to_norm = apply_active_mask_to_norm
         self.dead_radius = dead_radius
         self.dead_radius_scope = dead_radius_scope
@@ -379,19 +375,11 @@ class GEIMTrainer:
                     if not np.all(np.isfinite(active_matrix)):
                         raise ValueError("Interpolation matrix contains nonfinite values.")
 
-                    if self.residual_update == "full_interpolation":
-                        self._rebuild_full_residuals(
-                            source_matrix, residuals, basis_matrix, active_matrix, basis_index,
-                            sensor_field_paths, sensor_local_indices, sensor_types, scaling_factors,
-                            field_layout, training_result, resolved_definitions, number_of_rows,
-                            number_of_snapshots,
-                        )
-                    else:
-                        self._update_hierarchical_residuals(
-                            residuals, basis_matrix, basis_index, field_path, local_index, sensor_type,
-                            scaling, layout, training_result, resolved_definitions[field_path],
-                            number_of_rows, number_of_snapshots,
-                        )
+                    self._update_residuals(
+                        residuals, basis_matrix, basis_index, field_path, local_index, sensor_type,
+                        scaling, layout, training_result, resolved_definitions[field_path],
+                        number_of_rows, number_of_snapshots,
+                    )
                     self._apply_dead_radius(
                         working_candidates, working_masks, field_layout, training_result,
                         field_path, sensor_coordinates[basis_index]
@@ -413,7 +401,6 @@ class GEIMTrainer:
         return {
             "model_path": model_path,
             "trained_rank": self.rank,
-            "residual_update": self.residual_update,
             "observable_fields": list(self.observable_fields),
             "sensor_definitions": resolved_definitions,
             "sensor_field_indices": sensor_field_indices,
@@ -662,7 +649,7 @@ class GEIMTrainer:
                 field_path = field_paths[row]
                 info = layout[field_path]
                 values = np.asarray(basis[int(info["start"]):int(info["stop"]), column])
-                interpolation[row, column] = _evaluate_sensor_at_one_cell(
+                interpolation[row, column] = _evaluate_one_sensor(
                     values, int(local_indices[row]), info, sensor_types[row],
                     result, definitions[field_path],
                 ) / scalings[row]
@@ -674,31 +661,13 @@ class GEIMTrainer:
             path = field_paths[sensor_index]
             info = layout[path]
             values = np.asarray(matrix[int(info["start"]):int(info["stop"]), snapshot_index])
-            measurements[sensor_index] = _evaluate_sensor_at_one_cell(
+            measurements[sensor_index] = _evaluate_one_sensor(
                 values, int(local_indices[sensor_index]), info,
                 sensor_types[sensor_index], result, definitions[path],
             ) / scalings[sensor_index]
         return measurements
 
-    def _rebuild_full_residuals(self, source: Any, residuals: Any, basis: Any, interpolation: np.ndarray, basis_index: int, field_paths: list[str], local_indices: np.ndarray, sensor_types: list[str], scalings: np.ndarray, layout: dict[str, dict[str, object]], result: dict[str, object], definitions: dict[str, dict[str, object]], rows: int, columns: int) -> None:
-        """Rebuild full residuals as original snapshots minus reconstructions.
-
-        Each selected sensor is applied to an original training snapshot to form
-        the right-hand side. Solving the interpolation system gives basis
-        coefficients, whose full-state reconstruction is subtracted. Direct
-        solve is preferred to forming a numerical matrix inverse.
-        """
-        for snapshot_index in range(columns):
-            measurements = self._measurement_vector(
-                source, snapshot_index, basis_index, field_paths, local_indices,
-                sensor_types, scalings, layout, result, definitions,
-            )
-            coefficients = np.linalg.solve(interpolation, measurements)
-            for start in range(0, rows, self.row_chunk_size):
-                stop = min(start + self.row_chunk_size, rows)
-                residuals[start:stop, snapshot_index] = source[start:stop, snapshot_index] - basis[start:stop, : basis_index + 1] @ coefficients
-
-    def _update_hierarchical_residuals(
+    def _update_residuals(
         self,
         residuals: Any,
         basis: Any,
@@ -726,7 +695,7 @@ class GEIMTrainer:
             field_residual = np.asarray(
                 residuals[field_start:field_stop, snapshot_index]
             )
-            coefficient = _evaluate_sensor_at_one_cell(
+            coefficient = _evaluate_one_sensor(
                 field_residual,
                 sensor_local_index,
                 field_layout_entry,
@@ -761,7 +730,7 @@ class GEIMTrainer:
             "algorithm_name": "SensorFOAM GEIM", "format_version": "1", "trained_rank": self.rank,
             "number_of_degrees_of_freedom": result["shape"][0], "number_of_training_snapshots": result["shape"][1],
             "matrix_orientation": "degrees_of_freedom_by_snapshots", "norm": self.norm,
-            "residual_update": self.residual_update, "apply_active_mask_to_norm": self.apply_active_mask_to_norm,
+            "apply_active_mask_to_norm": self.apply_active_mask_to_norm,
             "dead_radius": -1.0 if self.dead_radius is None else self.dead_radius, "dead_radius_scope": self.dead_radius_scope,
             "zero_tolerance": self.zero_tolerance, "active_mask_meaning": "True means active or eligible",
             "sensor_field_indices_meaning": "index into the complete field_layout ordering",
@@ -949,7 +918,7 @@ class GEIMReconstructor:
             path = self.sensor_field_paths[index]
             layout = result["field_layout"][path]
             values = np.asarray(matrix[int(layout["start"]):int(layout["stop"]), column])
-            measurements[index] = _evaluate_sensor_at_one_cell(
+            measurements[index] = _evaluate_one_sensor(
                 values, int(self.sensor_local_indices[index]), layout,
                 self.sensor_types[index], result, self.sensor_definitions[path],
             ) / self.scaling_factors[index]
