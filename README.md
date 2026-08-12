@@ -122,3 +122,13 @@ snapshots are assumed to have meshes compatible with this reference mesh.
 This current phase supports scalar fields and three-component vector fields.
 It does not include POD, GEIM, sensor placement, surrogate models, plotting,
 tests, or command-line tools.
+
+## GEIM
+
+SensorFOAM includes GEIMTrainer for offline basis/sensor selection and
+GEIMReconstructor for online reconstruction. They accept the existing snapshot
+result dictionaries, support memory and HDF5 matrices, and store trained models
+in HDF5. See [GEIM theory](docs/geim/README.md), the
+[paper workflow](examples/paper_geim_workflow.py), the
+[generalized workflow](examples/generalized_geim_workflow.py), and
+[test notes](tests/README.md).

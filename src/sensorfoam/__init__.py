@@ -9,7 +9,8 @@ matrix.  Import the two main classes to discover data and build a matrix:
 dictionary.  The package never modifies the original OpenFOAM case files.
 """
 
+from .geim import GEIMReconstructor, GEIMTrainer
 from .snapshot_manager import SnapshotManager
 from .snapshot_matrix_builder import SnapshotMatrixBuilder, read_snapshot_matrix
 
-__all__ = ["SnapshotManager", "SnapshotMatrixBuilder", "read_snapshot_matrix"]
+__all__ = ["GEIMReconstructor", "GEIMTrainer", "SnapshotManager", "SnapshotMatrixBuilder", "read_snapshot_matrix"]

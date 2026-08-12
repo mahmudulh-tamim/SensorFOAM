@@ -189,8 +189,17 @@ class SnapshotMatrixBuilder:
             ``field_layout``: Per-field row ranges and interpretation metadata.
             ``mesh``: Centroids, volumes, and cell count for each region.
             ``volume_weights``: One cell-volume value for every matrix row.
-            ``region_masks``: Boolean cell masks keyed by mesh region.
-            ``snapshot_mask``: Boolean mask with one value per matrix row.
+            ``region_masks``: Boolean physical-cell masks keyed by mesh region.
+            ``field_masks``: Boolean physical-cell masks keyed by field path.
+                Each has shape ``(number_of_cells,)`` and uses True for active
+                cells.
+            ``snapshot_mask``: Boolean matrix-row mask obtained by expanding
+                ``region_mask & field_mask`` for every field.
+
+            ``region_masks`` describe physical cells by region. ``field_masks``
+            describe physical cells by field. ``snapshot_mask`` describes matrix
+            rows. For vector components, physical ``[T, F, T]`` expands to matrix
+            rows ``[T, F, T, T, F, T, T, F, T]`` for the Ux, Uy, and Uz blocks.
 
         Raises:
             ValueError: If snapshots are empty, malformed, or field sizes differ.
@@ -553,24 +562,42 @@ class SnapshotMatrixBuilder:
         snapshot_mask = np.empty(total_degrees_of_freedom, dtype=bool)
         for field_path, layout in field_layout.items():
             region = layout["region"]
+            number_of_cells = int(layout["number_of_cells"])
+            expected_shape = (number_of_cells,)
+            if region not in region_masks:
+                raise ValueError(f"Missing region mask for {region!r}.")
+            if field_path not in field_masks:
+                raise ValueError(f"Missing field mask for '{field_path}'.")
+            region_mask = np.asarray(region_masks[region], dtype=bool)
+            field_mask = np.asarray(field_masks[field_path], dtype=bool)
+            if region_mask.shape != expected_shape:
+                raise ValueError(
+                    f"Region mask for {region!r} has shape {region_mask.shape}; "
+                    f"expected {expected_shape}."
+                )
+            if field_mask.shape != expected_shape:
+                raise ValueError(
+                    f"Field mask for '{field_path}' has shape {field_mask.shape}; "
+                    f"expected {expected_shape}."
+                )
+
             # Both masks operate on physical cells. True means active, so
             # their intersection is this field's effective active cell domain.
-            region_mask = region_masks[region]
-            effective_cell_mask = region_mask & field_masks[field_path]
+            effective_cell_mask = region_mask & field_mask
             start = int(layout["start"])
             stop = int(layout["stop"])
 
             # Every physical cell appears once in each x, y, and z row block.
             if layout["field_type"] == "vector_components":
-                field_mask = np.tile(effective_cell_mask, 3)
+                matrix_row_mask = np.tile(effective_cell_mask, 3)
             else:
-                field_mask = effective_cell_mask
-            if field_mask.size != stop - start:
+                matrix_row_mask = effective_cell_mask
+            if matrix_row_mask.shape != (stop - start,):
                 raise ValueError(
-                    f"Mask for field '{field_path}' has {field_mask.size} values; "
-                    f"expected {stop - start}."
+                    f"Matrix-row mask for field '{field_path}' has shape "
+                    f"{matrix_row_mask.shape}; expected ({stop - start},)."
                 )
-            snapshot_mask[start:stop] = field_mask
+            snapshot_mask[start:stop] = matrix_row_mask
         return snapshot_mask
 
     def mask_mesh_zones(
@@ -672,9 +699,29 @@ class SnapshotMatrixBuilder:
             raise ValueError("Result region_masks and shape are invalid.")
         if np.asarray(result["snapshot_mask"], dtype=bool).shape != (int(result["shape"][0]),):
             raise ValueError("Result snapshot_mask must contain one value per matrix row.")
-        missing_field_masks = set(layout) - set(existing_field_masks)
-        if missing_field_masks:
-            raise ValueError(f"Result is missing field masks: {sorted(missing_field_masks)}")
+        for existing_field_path, layout_entry in layout.items():
+            if existing_field_path not in existing_field_masks:
+                raise ValueError(f"Result is missing field mask: '{existing_field_path}'.")
+            region = layout_entry["region"]
+            if region not in existing_region_masks:
+                raise ValueError(f"Result is missing region mask for {region!r}.")
+            expected_shape = (int(layout_entry["number_of_cells"]),)
+            existing_field_mask = np.asarray(
+                existing_field_masks[existing_field_path], dtype=bool
+            )
+            existing_region_mask = np.asarray(
+                existing_region_masks[region], dtype=bool
+            )
+            if existing_field_mask.shape != expected_shape:
+                raise ValueError(
+                    f"Existing field mask for '{existing_field_path}' has shape "
+                    f"{existing_field_mask.shape}; expected {expected_shape}."
+                )
+            if existing_region_mask.shape != expected_shape:
+                raise ValueError(
+                    f"Existing region mask for {region!r} has shape "
+                    f"{existing_region_mask.shape}; expected {expected_shape}."
+                )
         updated = {name: np.asarray(mask, dtype=bool).copy()
                    for name, mask in existing_field_masks.items()}
         for field_path, mask in field_masks.items():

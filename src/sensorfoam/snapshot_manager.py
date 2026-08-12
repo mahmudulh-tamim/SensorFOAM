@@ -220,11 +220,15 @@ class SnapshotManager:
             case_path: Immediate child directory being considered as a case.
 
         Returns:
-            True when one OpenFOAM indicators are present.
+            True when at least one OpenFOAM indicator is present.
         """
-        if (case_path / "constant").is_dir() and (case_path / "system").is_dir():
+        if (case_path / "constant").is_dir() or (case_path / "system").is_dir():
             return True
-        return False
+
+        return any(
+            path.is_dir() and self._time_value(path.name) is not None
+            for path in case_path.iterdir()
+        )
 
     def _discover_times(self, case_path: Path) -> list[str]:
         """Return eligible numeric time names from one case in numeric order.
