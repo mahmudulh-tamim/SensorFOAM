@@ -162,7 +162,6 @@ class GEIMTrainer:
             w_j = exp(-d_j**2 / (2 sigma**2)). Gaussian currently supports
             scalar and stored vector-magnitude fields, not raw vector components.
         norm: ``weighted_l2`` or ``linf`` for greedy field residual scores.
-        residual_update: ``full_interpolation`` or ``hierarchical``.
         apply_active_mask_to_norm: Defaults to True. When True, effective active
             masks restrict both sensor placement and greedy observable-field
             norms. When False, masks restrict placement only.
@@ -630,29 +629,76 @@ class GEIMTrainer:
         return norms
 
 
-    def _update_interpolation_matrix(self, interpolation: np.ndarray, basis: Any, basis_index: int, field_paths: list[str], local_indices: np.ndarray, sensor_types: list[str], scalings: np.ndarray, layout: dict[str, dict[str, object]], result: dict[str, object], definitions: dict[str, dict[str, object]]) -> None:
-        """Fill interpolation[i, j] = sensor_i(basis_j) / scaling_factor_i.
+    def _update_interpolation_matrix(
+        self,
+        interpolation: np.ndarray,
+        basis: Any,
+        basis_index: int,
+        field_paths: list[str],
+        local_indices: np.ndarray,
+        sensor_types: list[str],
+        scalings: np.ndarray,
+        layout: dict[str, dict[str, object]],
+        result: dict[str, object],
+        definitions: dict[str, dict[str, object]],
+    ) -> None:
+        """Fill the newest row of the hierarchical GEIM interpolation matrix.
 
-        Row i is one selected sensor and column j is one basis. Full
-        interpolation evaluates the new row and column. Hierarchical residual
-        bases already vanish at previous sensors, so it fills only the new row
-        and leaves a lower-triangular active system.
+        Row ``i`` represents sensor ``i`` and column ``j`` represents basis
+        function ``j``. Each entry is
+
+            interpolation[i, j] = sensor_i(basis_j) / scaling_factor_i
+
+        Hierarchical residual construction makes every new basis vanish at all
+        previously selected sensors. Therefore entries above the diagonal are zero,
+        and only the newest row needs to be evaluated explicitly.
+
+        For a newly selected basis with index ``m``, this method fills
+
+            interpolation[m, 0],
+            interpolation[m, 1],
+            ...,
+            interpolation[m, m].
+
+        This produces a lower-triangular interpolation matrix.
         """
-        rows = range(basis_index + 1) if self.residual_update == "full_interpolation" else [basis_index]
-        for row in rows:
-            columns = (
-                range(basis_index + 1)
-                if self.residual_update == "hierarchical" or row == basis_index
-                else [basis_index]
+
+        # The only row that is new at this GEIM iteration is the row belonging
+        # to the newly selected sensor.
+        row = basis_index
+
+        # The new sensor must be evaluated on every basis selected so far.
+        # These are basis columns 0 through basis_index, inclusive.
+        for column in range(basis_index + 1):
+
+            # Sensor ``row`` belongs to this observable field.
+            field_path = field_paths[row]
+
+            # The field layout tells us where this field is stored inside the
+            # complete snapshot/basis vector.
+            info = layout[field_path]
+
+            # Extract this field from basis function ``column``.
+            values = np.asarray(
+                basis[
+                    int(info["start"]):int(info["stop"]),
+                    column,
+                ]
             )
-            for column in columns:
-                field_path = field_paths[row]
-                info = layout[field_path]
-                values = np.asarray(basis[int(info["start"]):int(info["stop"]), column])
-                interpolation[row, column] = _evaluate_one_sensor(
-                    values, int(local_indices[row]), info, sensor_types[row],
-                    result, definitions[field_path],
-                ) / scalings[row]
+
+            # Evaluate sensor ``row`` on basis function ``column`` and normalize
+            # by the scaling factor associated with that sensor.
+            interpolation[row, column] = (
+                _evaluate_one_sensor(
+                    values,
+                    int(local_indices[row]),
+                    info,
+                    sensor_types[row],
+                    result,
+                    definitions[field_path],
+                )
+                / scalings[row]
+            )
 
     def _measurement_vector(self, matrix: Any, snapshot_index: int, basis_index: int, field_paths: list[str], local_indices: np.ndarray, sensor_types: list[str], scalings: np.ndarray, layout: dict[str, dict[str, object]], result: dict[str, object], definitions: dict[str, dict[str, object]]) -> np.ndarray:
         """Form normalized GEIM measurements for one original or residual column."""
