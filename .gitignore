@@ -3,3 +3,4 @@ notebooks/
 notebook_outputs/
 examples/
 docs/
+src/sensorfoam/__pycache__/
