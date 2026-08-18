@@ -4,3 +4,15 @@ notebook_outputs/
 examples/
 docs/
 src/sensorfoam/__pycache__/
+
+# External test-data archives
+test_data/archives/*
+!test_data/archives/.gitkeep
+
+# Extracted external test data
+test_data/case_space/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
