@@ -36,7 +36,7 @@ from typing import Any, Protocol, Sequence
 
 import numpy as np
 
-from .snapshot_matrix_builder import read_snapshot_matrix
+from ..snapshots.snapshot_matrix_builder import read_snapshot_matrix
 
 
 class GEIMReconstructorLike(Protocol):

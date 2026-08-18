@@ -10,7 +10,7 @@ dictionary.  The package never modifies the original OpenFOAM case files.
 """
 
 from .geim import GEIMReconstructor, GEIMTrainer
-from .snapshot_manager import SnapshotManager
-from .snapshot_matrix_builder import SnapshotMatrixBuilder, read_snapshot_matrix
+from .snapshots.snapshot_manager import SnapshotManager
+from .snapshots.snapshot_matrix_builder import SnapshotMatrixBuilder, read_snapshot_matrix
 
 __all__ = ["GEIMReconstructor", "GEIMTrainer", "SnapshotManager", "SnapshotMatrixBuilder", "read_snapshot_matrix"]

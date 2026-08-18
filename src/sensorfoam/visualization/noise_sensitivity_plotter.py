@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .noise_sensitivity import NoiseSensitivityResult
+from ..analysis.noise_sensitivity import NoiseSensitivityResult
 
 
 class NoiseSensitivityPlotter:

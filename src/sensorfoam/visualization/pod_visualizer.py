@@ -7,8 +7,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .pod import PODCalculator
-from .snapshot_manager import SnapshotManager
+from ..decomposition.pod import PODCalculator
+from ..snapshots.snapshot_manager import SnapshotManager
 from .visualization import MeshVisualizer2D
 
 

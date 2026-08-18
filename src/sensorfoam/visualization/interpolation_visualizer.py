@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-from .snapshot_manager import SnapshotManager
-from .snapshot_matrix_builder import read_snapshot_matrix
+from ..snapshots.snapshot_manager import SnapshotManager
+from ..snapshots.snapshot_matrix_builder import read_snapshot_matrix
 from .visualization import MeshVisualizer2D
 
 

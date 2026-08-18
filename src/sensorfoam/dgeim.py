@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .pod import PODCalculator
+from .decomposition.pod import PODCalculator
 
 
 class DGEIM(PODCalculator):

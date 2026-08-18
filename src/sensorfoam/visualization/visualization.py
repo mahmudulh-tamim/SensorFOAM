@@ -24,7 +24,7 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import Normalize
 from matplotlib.ticker import MaxNLocator
 
-from .snapshot_manager import SnapshotManager
+from ..snapshots.snapshot_manager import SnapshotManager
 
 
 class MeshVisualizer2D:
