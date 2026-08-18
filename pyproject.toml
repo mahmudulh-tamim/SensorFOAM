@@ -9,7 +9,11 @@ description = "Simple, read-only OpenFOAM snapshot matrix construction"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "SensorFOAM contributors" }]
+authors = [
+    { name = "Mahmudul Hasan Tamim", },
+    { name = "Jean C. Ragusa" }, 
+    { name = "Francesco A.B. Silva" } 
+]
 dependencies = ["numpy>=1.23", "fluidfoam", "h5py>=3.8"]
 
 [tool.setuptools]
