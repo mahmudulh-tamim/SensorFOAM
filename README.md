@@ -1,4 +1,4 @@
-# SensorFOAM
+# SensorFOAM: Sensor Selection and Data Assimilation in OpenFOAM
 
 SensorFOAM is a small Python package for reading a collection of OpenFOAM
 simulation snapshots and placing them in one matrix. It is deliberately
