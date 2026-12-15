@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "Please cite SensorFOAM when you use this software. Cite the accompanying paper separately when using its method or results."
+title: SensorFOAM
+type: software
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/mahmudulh-tamim/SensorFOAM"
+authors:
+  - given-names: Mahmudul Hasan
+    family-names: Tamim
+    orcid: "https://orcid.org/0009-0003-1251-9264"
+  - given-names: Jean C.
+    family-names: Ragusa
+  - given-names: Francesco A.B.
+    family-names: Silva
+abstract: "Python tools for assembling OpenFOAM snapshots, learning reduced bases and reconstructing fields from sparse measurements."
+keywords:
+  - OpenFOAM
+  - reduced-order modeling
+  - empirical interpolation
+  - sensor placement

@@ -1,16 +1,24 @@
-"""SensorFOAM's small public API.
+"""Read snapshots, build reduced models and evaluate reconstructions.
 
-SensorFOAM currently helps researchers turn OpenFOAM time directories into a
-matrix.  Import the two main classes to discover data and build a matrix:
-
-    from sensorfoam import SnapshotManager, SnapshotMatrixBuilder
-
-``read_snapshot_matrix`` reads a slice from either a NumPy or HDF5 result
-dictionary.  The package never modifies the original OpenFOAM case files.
+Plotting tools live in sensorfoam.visualization so importing the numerical
+API does not require a plotting environment.
 """
 
+from .analysis import NoiseSensitivityAnalyzer
+from .decomposition import PODCalculator
+from .dgeim import DGEIM
 from .geim import GEIMReconstructor, GEIMTrainer
-from .snapshots.snapshot_manager import SnapshotManager
-from .snapshots.snapshot_matrix_builder import SnapshotMatrixBuilder, read_snapshot_matrix
+from .sensors import Sensor
+from .snapshots import SnapshotManager, SnapshotMatrixBuilder, read_snapshot_matrix
 
-__all__ = ["GEIMReconstructor", "GEIMTrainer", "SnapshotManager", "SnapshotMatrixBuilder", "read_snapshot_matrix"]
+__all__ = [
+    "SnapshotManager",
+    "SnapshotMatrixBuilder",
+    "read_snapshot_matrix",
+    "PODCalculator",
+    "Sensor",
+    "GEIMTrainer",
+    "GEIMReconstructor",
+    "DGEIM",
+    "NoiseSensitivityAnalyzer",
+]

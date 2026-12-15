@@ -1,4 +1,4 @@
-"""Prepare the external SensorFOAM test dataset.
+"""Extract the original uncompressed test archive for legacy experiments.
 
 This script extracts the locally supplied ``case_space.tar`` archive into the
 repository's ``test_data`` directory.
@@ -23,9 +23,7 @@ import tarfile
 # Repository paths
 # ---------------------------------------------------------------------------
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-
-TEST_DATA_DIRECTORY = REPOSITORY_ROOT / "test_data"
+TEST_DATA_DIRECTORY = Path(__file__).resolve().parent
 
 ARCHIVE_PATH = (
     TEST_DATA_DIRECTORY

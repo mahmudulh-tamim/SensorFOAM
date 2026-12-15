@@ -1,18 +1,25 @@
-tests/
-notebooks/
-notebook_outputs/
-examples/
-docs/
-src/sensorfoam/__pycache__/
-
-# External test-data archives
-test_data/archives/*
-!test_data/archives/.gitkeep
-
-# Extracted external test data
-test_data/case_space/
-
-# Python cache files
+# Private workspace, generated results and Python environment
+/.local/
+/.venv/
+.pytest_cache/
+.ipynb_checkpoints/
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+build/
+dist/
+
+# Large files from the current and legacy data preparation scripts
+/test_data/archives/*
+!/test_data/archives/.gitkeep
+/test_data/case_space/
+/test_data/msfr/
+/test_data/.msfr-*/
+
+# Output paths still used by older notebooks
+notebook_outputs/
+
+# Local planning notes
+TODO.md
+/CI_CD_PLAN.md

@@ -1,29 +1,47 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sensorfoam"
 version = "0.1.0"
-description = "Simple, read-only OpenFOAM snapshot matrix construction"
+description = "OpenFOAM snapshot matrices, reduced models and reconstruction from sparse sensors"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Mahmudul Hasan Tamim", },
-    { name = "Jean C. Ragusa" }, 
-    { name = "Francesco A.B. Silva" } 
+    { name = "Mahmudul Hasan Tamim" },
+    { name = "Jean C. Ragusa" },
+    { name = "Francesco A.B. Silva" }
 ]
 dependencies = ["numpy>=1.23", "fluidfoam", "h5py>=3.8"]
+
+[project.urls]
+Repository = "https://github.com/mahmudulh-tamim/SensorFOAM"
+Documentation = "https://github.com/mahmudulh-tamim/SensorFOAM/blob/main/src/sensorfoam/README.md"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["sensorfoam", "sensorfoam.*"]
 
 [project.optional-dependencies]
+examples = [
+    "jupyterlab>=4",
+    "ipykernel>=6",
+    "matplotlib>=3.8",
+    "pandas>=2",
+    "scipy>=1.10",
+    "seaborn>=0.13",
+]
 test = ["pytest>=8"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+cache_dir = ".local/pytest_cache"
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+addopts = "--strict-markers -m 'not integration'"
+markers = ["integration: requires the extracted MSFR case_space dataset"]

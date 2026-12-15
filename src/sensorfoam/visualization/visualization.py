@@ -23,6 +23,7 @@ import numpy as np
 from matplotlib.collections import LineCollection
 from matplotlib.colors import Normalize
 from matplotlib.ticker import MaxNLocator
+from matplotlib.tri import Triangulation
 
 from ..snapshots.snapshot_manager import SnapshotManager
 
@@ -462,9 +463,10 @@ class MeshVisualizer2D:
             value_min -= padding
             value_max += padding
 
+        # Pass geometry explicitly so large field values are never parsed
+        # as integer triangle indices by Matplotlib.
         contour = ax.tricontourf(
-            x,
-            y,
+            Triangulation(x, y),
             values,
             levels=levels,
             cmap=cmap,

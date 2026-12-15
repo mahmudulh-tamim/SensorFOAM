@@ -32,31 +32,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
-from ..snapshots.snapshot_matrix_builder import read_snapshot_matrix
-
-
-class GEIMReconstructorLike(Protocol):
-    """Small public interface needed from ``GEIMReconstructor``.
-
-    A Protocol documents the attributes this analysis needs without coupling
-    the module to a concrete implementation class.
-    """
-
-    trained_rank: int
-    model_path: Path
-    field_layout: dict[str, dict[str, object]]
-    sensor_definitions: dict[str, dict[str, object]]
-    sensor_field_paths: list[str]
-    sensor_local_indices: np.ndarray
-    sensor_types: list[str]
-    scaling_factors: np.ndarray
-    interpolation_matrix: np.ndarray
-
-
+from ..geim import GEIMReconstructor
+from ..snapshots import read_snapshot_matrix
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,7 +313,7 @@ class NoiseSensitivityAnalyzer:
 
     def __init__(
         self,
-        reconstructor: GEIMReconstructorLike,
+        reconstructor: GEIMReconstructor,
         *,
         ranks: Sequence[int],
         noise_cases: Sequence[
@@ -471,7 +452,7 @@ class NoiseSensitivityAnalyzer:
         # The normalized noise-free GEIM measurements are independent of the
         # selected prefix rank.  Compute them once at the maximum requested
         # rank and later take prefixes.
-        measurement_matrix = self._measurement_matrix(
+        measurement_matrix = self.reconstructor.measure(
             testing_result,
             rank=max_rank,
         )
@@ -481,22 +462,12 @@ class NoiseSensitivityAnalyzer:
         coefficient_matrix_by_rank: list[np.ndarray] = []
         noise_matrix_by_rank: list[list[np.ndarray]] = []
         delta_coefficients_by_rank: list[list[np.ndarray]] = []
-        inverse_by_rank: list[np.ndarray] = []
 
         for rank in self.ranks:
             active_matrix = np.asarray(
                 self.reconstructor.interpolation_matrix[:rank, :rank],
                 dtype=float,
             )
-
-            # ``solve(A, I)`` is numerically preferable to explicitly calling
-            # ``inv(A)`` while producing the same inverse needed by the paper
-            # operator formulas.
-            inverse_matrix = np.linalg.solve(
-                active_matrix,
-                np.eye(rank, dtype=float),
-            )
-            inverse_by_rank.append(inverse_matrix)
 
             coefficients = np.linalg.solve(
                 active_matrix,
@@ -534,7 +505,7 @@ class NoiseSensitivityAnalyzer:
         # P_global can be assembled by summing each field's weighted Gram
         # contribution because the full mass matrix is block diagonal in the
         # row layout.
-        global_gram_by_rank = [
+        global_operators = [
             np.zeros((rank, rank), dtype=float)
             for rank in self.ranks
         ]
@@ -589,19 +560,15 @@ class NoiseSensitivityAnalyzer:
                         noise_free_field - true_field_matrix
                     )
 
-                    weighted_gram = basis_field.T @ (
-                        basis_field * weights[:, None]
-                    )
-                    global_gram_by_rank[
-                        rank_index
-                    ] += weighted_gram
-
-                    inverse_matrix = inverse_by_rank[rank_index]
-                    field_operator = (
-                        inverse_matrix.T
-                        @ weighted_gram
-                        @ inverse_matrix
-                    )
+                    # For normalized readings y, the field response is H y.
+                    # Solve A.T H.T = basis.T before forming its weighted Gram
+                    # matrix. This avoids an explicit inverse and cancellation
+                    # from transforming a Gram matrix of unscaled basis columns.
+                    active = self.reconstructor.interpolation_matrix[:rank, :rank]
+                    response = np.linalg.solve(active.T, basis_field.T).T
+                    weighted_response = np.sqrt(weights)[:, None] * response
+                    field_operator = weighted_response.T @ weighted_response
+                    global_operators[rank_index] += field_operator
 
                     eigenvalues, eigenvectors = np.linalg.eigh(
                         field_operator
@@ -740,12 +707,7 @@ class NoiseSensitivityAnalyzer:
 
         # Complete the global theoretical operator properties.
         for rank_index, rank in enumerate(self.ranks):
-            inverse_matrix = inverse_by_rank[rank_index]
-            global_operator = (
-                inverse_matrix.T
-                @ global_gram_by_rank[rank_index]
-                @ inverse_matrix
-            )
+            global_operator = global_operators[rank_index]
 
             eigenvalues, eigenvectors = np.linalg.eigh(
                 global_operator
@@ -846,153 +808,6 @@ class NoiseSensitivityAnalyzer:
             global_empirical_w=global_empirical_w,
         )
 
-    def _measurement_matrix(
-        self,
-        result: dict[str, object],
-        *,
-        rank: int,
-    ) -> np.ndarray:
-        """Evaluate normalized stored GEIM sensors for every testing snapshot.
-
-        This reproduces the public reconstruction convention:
-            measurement = sensor_functional(field) / scaling_factor
-
-        The later noise is added *after* this normalization, exactly as in the
-        legacy paper experiment.
-        """
-        n_snapshots = int(result["shape"][1])
-        measurements = np.empty(
-            (rank, n_snapshots),
-            dtype=float,
-        )
-
-        field_cache: dict[str, np.ndarray] = {}
-
-        for sensor_index in range(rank):
-            field_path = self.reconstructor.sensor_field_paths[
-                sensor_index
-            ]
-            layout = result["field_layout"][field_path]
-            start = int(layout["start"])
-            stop = int(layout["stop"])
-
-            if field_path not in field_cache:
-                values = np.asarray(
-                    read_snapshot_matrix(
-                        result,
-                        rows=slice(start, stop),
-                        columns=slice(None),
-                    ),
-                    dtype=float,
-                )
-                if values.ndim == 1:
-                    values = values[:, None]
-                field_cache[field_path] = values
-
-            field_values = field_cache[field_path]
-
-            local_index = int(
-                self.reconstructor.sensor_local_indices[
-                    sensor_index
-                ]
-            )
-            sensor_type = self.reconstructor.sensor_types[
-                sensor_index
-            ]
-            definition = self.reconstructor.sensor_definitions[
-                field_path
-            ]
-
-            measurements[sensor_index, :] = (
-                self._evaluate_sensor_all_snapshots(
-                    field_values=field_values,
-                    local_index=local_index,
-                    layout=layout,
-                    sensor_type=sensor_type,
-                    result=result,
-                    definition=definition,
-                )
-                / float(
-                    self.reconstructor.scaling_factors[
-                        sensor_index
-                    ]
-                )
-            )
-
-        return measurements
-
-    @staticmethod
-    def _evaluate_sensor_all_snapshots(
-        *,
-        field_values: np.ndarray,
-        local_index: int,
-        layout: dict[str, object],
-        sensor_type: str,
-        result: dict[str, object],
-        definition: dict[str, object],
-    ) -> np.ndarray:
-        """Evaluate one stored sensor for all testing snapshots.
-
-        This mirrors the sensor functional definitions used by modern GEIM:
-        point, vector magnitude, and local volume average.
-        """
-        number_of_cells = int(layout["number_of_cells"])
-
-        if sensor_type == "point":
-            return field_values[local_index, :]
-
-        if sensor_type == "vector_magnitude":
-            if layout["field_type"] == "vector_magnitude":
-                return field_values[local_index, :]
-
-            return np.sqrt(
-                field_values[local_index, :] ** 2
-                + field_values[
-                    local_index + number_of_cells, :
-                ]
-                ** 2
-                + field_values[
-                    local_index + 2 * number_of_cells, :
-                ]
-                ** 2
-            )
-
-        if sensor_type == "volume_average":
-            region = layout["region"]
-            centroids = np.asarray(
-                result["mesh"][region]["centroids"],
-                dtype=float,
-            )
-            volumes = np.asarray(
-                result["mesh"][region]["volumes"],
-                dtype=float,
-            )
-            radius = float(definition["radius"])
-
-            neighborhood = (
-                np.linalg.norm(
-                    centroids - centroids[local_index],
-                    axis=1,
-                )
-                < radius
-            )
-            total_volume = float(
-                np.sum(volumes[neighborhood])
-            )
-
-            if total_volume <= 0:
-                return field_values[local_index, :]
-
-            return np.sum(
-                field_values[neighborhood, :]
-                * volumes[neighborhood, None],
-                axis=0,
-            ) / total_volume
-
-        raise ValueError(
-            f"Unsupported GEIM sensor type: {sensor_type!r}."
-        )
-
     def _matrix_column_norms(
         self,
         values: np.ndarray,
@@ -1033,29 +848,6 @@ class NoiseSensitivityAnalyzer:
                 "testing_result is missing required keys: "
                 f"{sorted(missing)}."
             )
-
-        expected_layout = self.reconstructor.field_layout
-        current_layout = result["field_layout"]
-
-        if list(current_layout) != list(expected_layout):
-            raise ValueError(
-                "Testing field order does not match the GEIM model."
-            )
-
-        for field_path, expected in expected_layout.items():
-            current = current_layout[field_path]
-            for key in (
-                "start",
-                "stop",
-                "field_type",
-                "vector_mode",
-                "number_of_cells",
-            ):
-                if current[key] != expected[key]:
-                    raise ValueError(
-                        f"Testing field {field_path!r} has "
-                        f"incompatible {key!r}."
-                    )
 
         rows = int(result["shape"][0])
         weights = np.asarray(result["volume_weights"])

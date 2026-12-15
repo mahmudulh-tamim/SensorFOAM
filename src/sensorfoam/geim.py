@@ -8,21 +8,10 @@ every row is a scalar value at a mesh cell.  During the offline phase,
 selects informative measurements.  During the online phase,
 :class:`GEIMReconstructor` uses those measurements to reconstruct new columns.
 
-Observable fields determine where sensors may be placed; all fields still occur
-in every basis and reconstruction. Supported sensor types are point,
-vector_magnitude, volume_average, and gaussian. Point sensors evaluate scalar
-values, vector-magnitude sensors combine stored component blocks, volume-average
-sensors form a local volume-weighted average, and Gaussian sensors form a
-volume-weighted Gaussian average. True in every mask means an active, eligible
-cell.
-
-Two residual updates are available.  ``full_interpolation`` rebuilds every
-training reconstruction after each selected basis, preserving the original
-paper implementation.  ``hierarchical`` subtracts only the newly selected
-basis from the current residual, preserving the standardized implementation.
-Both use the same measurement and storage code.  Residuals and bases live in
-HDF5 datasets, so an HDF5 training matrix is never converted into one giant
-NumPy array.
+Sensor definitions follow :class:`sensorfoam.Sensor`. Only observable fields
+supply readings. Every field participates in the reconstruction. Training
+subtracts the contribution of each new basis from the current residuals.
+The residual and basis matrices stay on disk.
 
 Example:
     trainer = GEIMTrainer(rank=8, observable_fields=["p"])
@@ -34,13 +23,19 @@ Example:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import logging
 import math
+import warnings
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
+
+from ._numerics import check_interpolation
+from .sensors import Sensor, make_sensors
 
 logger = logging.getLogger(__name__)
 
@@ -64,103 +59,17 @@ def _as_path(value: str | Path) -> Path:
     return Path(value).expanduser()
 
 
-def _evaluate_sensor_at_candidates(
-    field_values: np.ndarray,
-    candidate_indices: np.ndarray,
-    field_layout_entry: dict[str, object],
-    sensor_type: str,
-    result: dict[str, object],
-    sensor_definition: dict[str, object],
-) -> np.ndarray:
-    """Evaluate one supported sensor functional at every candidate cell."""
-    number_of_cells = int(field_layout_entry["number_of_cells"])
-    if sensor_type == "point":
-        return field_values[candidate_indices]
-    if sensor_type == "vector_magnitude":
-        if field_layout_entry["field_type"] == "vector_magnitude":
-            return field_values[candidate_indices]
-        ux = field_values[candidate_indices]
-        uy = field_values[candidate_indices + number_of_cells]
-        uz = field_values[candidate_indices + 2 * number_of_cells]
-        return np.sqrt(ux**2 + uy**2 + uz**2)
-
-    region = field_layout_entry["region"]
-    centroids = np.asarray(result["mesh"][region]["centroids"])
-    volumes = np.asarray(result["mesh"][region]["volumes"])
-    if sensor_type == "gaussian":
-        gaussian_width = float(sensor_definition["sigma"])
-        measurements = np.empty(candidate_indices.size, dtype=float)
-        for position, local_cell_index in enumerate(candidate_indices):
-            distances = np.linalg.norm(
-                centroids - centroids[local_cell_index], axis=1
-            )
-            gaussian_weights = np.exp(
-                -(distances**2) / (2.0 * gaussian_width**2)
-            )
-            weighted_volumes = gaussian_weights * volumes
-            measurements[position] = np.sum(
-                field_values * weighted_volumes
-            ) / np.sum(weighted_volumes)
-        return measurements
-
-    radius = float(sensor_definition["radius"])
-    measurements = np.empty(candidate_indices.size, dtype=float)
-    for position, local_cell_index in enumerate(candidate_indices):
-        distances = np.linalg.norm(centroids - centroids[local_cell_index], axis=1)
-        neighborhood = distances < radius
-        neighborhood_volumes = volumes[neighborhood]
-        total_volume = np.sum(neighborhood_volumes)
-        if total_volume <= 0:
-            measurements[position] = field_values[local_cell_index]
-        else:
-            measurements[position] = np.sum(
-                field_values[neighborhood] * neighborhood_volumes
-            ) / total_volume
-    return measurements
-
-
-def _evaluate_one_sensor(
-    field_values: np.ndarray,
-    sensor_local_cell_index: int,
-    field_layout_entry: dict[str, object],
-    sensor_type: str,
-    result: dict[str, object],
-    sensor_definition: dict[str, object],
-) -> float:
-    """Evaluate one stored sensor through the candidate evaluator.
-
-    Delegation keeps training and reconstruction on the same sensor
-    functional, including Gaussian evaluation.
-    """
-    measurement = _evaluate_sensor_at_candidates(
-        field_values,
-        np.asarray([sensor_local_cell_index], dtype=int),
-        field_layout_entry,
-        sensor_type,
-        result,
-        sensor_definition,
-    )
-    return float(measurement[0])
-
-
 class GEIMTrainer:
-    """Train a GEIM basis and point-like measurement model from snapshot results.
+    """Learn a GEIM basis and sensor locations from a snapshot builder result.
 
-    The constructor only stores settings.  :meth:`fit` performs all numerical
-    work and writes a self-contained HDF5 model.  It accepts the plain result
-    dictionary returned by ``SnapshotMatrixBuilder``; it never relies on legacy
-    snapshot-builder objects.
+    The constructor stores settings. The fit method selects sensors, computes
+    the basis and writes the model to HDF5.
 
     Args:
         rank: Number of basis functions and measurements to select.
         observable_fields: Ordered field paths eligible for sensors.
-        sensor_definitions: Optional per-field dictionaries with type equal to
-            point, vector_magnitude, volume_average, or gaussian. A volume
-            average needs a positive radius. Gaussian uses
-            {"type": "gaussian", "sigma": positive_float} and evaluates
-            m = sum(u_j w_j V_j) / sum(w_j V_j), where
-            w_j = exp(-d_j**2 / (2 sigma**2)). Gaussian currently supports
-            scalar and stored vector-magnitude fields, not raw vector components.
+        sensor_definitions: One optional Sensor definition per observable field.
+            For example, {"T": {"type": "gaussian", "sigma": 0.05}}.
         norm: ``weighted_l2`` or ``linf`` for greedy field residual scores.
         apply_active_mask_to_norm: Defaults to True. When True, effective active
             masks restrict both sensor placement and greedy observable-field
@@ -185,7 +94,7 @@ class GEIMTrainer:
         zero_tolerance: float = 1e-14,
     ) -> None:
         """Validate inexpensive GEIM configuration without reading snapshots."""
-        if not isinstance(rank, int) or rank < 1:
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
             raise ValueError("rank must be a positive integer.")
         if not observable_fields:
             raise ValueError("observable_fields must contain at least one field path.")
@@ -235,7 +144,6 @@ class GEIMTrainer:
         # Path safety comes before ordinary output existence checks: an input
         # database is never a valid model destination, regardless of overwrite.
         resolved_model_path = model_path.resolve()
-        resolved_training_path = None
         if training_result["storage"] == "hdf5":
             resolved_training_path = _as_path(training_result["hdf5_path"]).resolve()
             if resolved_model_path == resolved_training_path:
@@ -252,42 +160,40 @@ class GEIMTrainer:
         # Sensor field indices refer to this complete state ordering, not the
         # shorter observable_fields list.
         all_field_paths = list(field_layout)
-        resolved_definitions = self._resolve_sensor_definitions(field_layout)
+        sensors = make_sensors(training_result, self.observable_fields, self.sensor_definitions)
+        if any(sensor.field_type == "vector_components" for sensor in sensors.values()):
+            warnings.warn(
+                "Magnitude of raw components is nonlinear. GEIM interpolation and "
+                "noise propagation assume linear measurements. Store speed with "
+                "vector_mode='magnitude' before training for a linear model.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        resolved_definitions = {field: sensor.definition for field, sensor in sensors.items()}
         working_candidates, working_masks = self._prepare_candidates(
             training_result, field_layout, candidate_indices_by_field
         )
-        workspace_path = model_path.with_name(f"{model_path.name}.workspace.h5")
-        resolved_workspace_path = workspace_path.resolve()
-        if resolved_workspace_path == resolved_model_path or (
-            resolved_training_path is not None
-            and resolved_workspace_path == resolved_training_path
-        ):
-            raise ValueError("GEIM residual workspace path collides with a model or training input.")
-        if workspace_path.exists():
-            workspace_path.unlink()
-
-        # The source matrix remains matrix-like: ndarray and h5py.Dataset share slices.
-        source_file = None
-        try:
-            if training_result["storage"] == "hdf5":
-                source_file = h5py.File(training_result["hdf5_path"], "r")
-                source_matrix = source_file["data"]
-            else:
-                source_matrix = training_result["matrix"]
-                assert isinstance(source_matrix, np.ndarray)
-
-            with h5py.File(workspace_path, "w") as workspace, h5py.File(model_path, "w") as model_file:
+        # Keep the previous model intact if a later sensor fails. Only publish
+        # the completed HDF5 file after all numerical checks have passed.
+        on_disk = training_result["storage"] == "hdf5"
+        source = h5py.File(training_result["hdf5_path"], "r") if on_disk else nullcontext()
+        with source as file, TemporaryDirectory(dir=model_path.parent) as directory:
+            source_matrix = file["data"] if on_disk else training_result["matrix"]
+            workspace_path = Path(directory) / "residuals.h5"
+            staged_model = Path(directory) / "model.h5"
+            with h5py.File(workspace_path, "w") as workspace, h5py.File(staged_model, "w") as model_file:
+                # Accumulate residuals in double precision even for float32 input.
                 residuals = workspace.create_dataset(
                     "residuals",
                     shape=(number_of_rows, number_of_snapshots),
-                    dtype=source_matrix.dtype,
+                    dtype=np.float64,
                     chunks=(min(number_of_rows, self.row_chunk_size), 1),
                 )
                 self._copy_matrix(source_matrix, residuals, number_of_rows, number_of_snapshots)
                 basis_matrix = model_file.create_dataset(
                     "basis_matrix",
                     shape=(number_of_rows, self.rank),
-                    dtype=source_matrix.dtype,
+                    dtype=np.float64,
                     chunks=(min(number_of_rows, self.row_chunk_size), 1),
                 )
                 interpolation_matrix = np.zeros((self.rank, self.rank), dtype=float)
@@ -301,7 +207,7 @@ class GEIMTrainer:
                 sensor_types: list[str] = []
 
                 original_field_norms = self._norm_table(
-                    source_matrix, training_result, field_layout, working_masks
+                    residuals, training_result, field_layout, working_masks
                 )
                 if np.any(original_field_norms <= self.zero_tolerance):
                     field_index, snapshot_index = np.unravel_index(
@@ -316,37 +222,26 @@ class GEIMTrainer:
                 for basis_index in range(self.rank):
                     # First scores are original norms; later scores are relative residual norms.
                     if basis_index == 0:
-                        scores = original_field_norms
+                        scores = original_field_norms.copy()
                     else:
                         residual_norms = self._norm_table(
                             residuals, training_result, field_layout, working_masks
                         )
                         scores = residual_norms / original_field_norms
+                    # A dead radius may exhaust one field while others remain usable.
+                    for i, field in enumerate(self.observable_fields):
+                        if working_candidates[field].size == 0:
+                            scores[i] = -np.inf
+                    if np.all(scores == -np.inf):
+                        raise ValueError(f"Candidate exhaustion before GEIM basis {basis_index + 1}.")
                     observable_index, snapshot_index = np.unravel_index(np.argmax(scores), scores.shape)
                     field_path = self.observable_fields[observable_index]
-                    layout = field_layout[field_path]
-                    start, stop = int(layout["start"]), int(layout["stop"])
+                    sensor = sensors[field_path]
 
                     # A complete residual column is the new basis, copied without RAM matrix allocation.
                     self._copy_column(residuals, snapshot_index, basis_matrix, basis_index, number_of_rows)
-                    basis_field_values = basis_matrix[start:stop, basis_index]
                     candidates = working_candidates[field_path]
-                    if candidates.size == 0:
-                        raise ValueError(
-                            f"Candidate exhaustion for observable field '{field_path}' "
-                            f"before GEIM basis {basis_index + 1}. This can occur "
-                            "when the active mask is restrictive or the dead radius "
-                            "removes all remaining candidate cells."
-                        )
-                    sensor_type = resolved_definitions[field_path]["type"]
-                    measurements = _evaluate_sensor_at_candidates(
-                        basis_field_values,
-                        candidates,
-                        layout,
-                        sensor_type,
-                        training_result,
-                        resolved_definitions[field_path],
-                    )
+                    measurements = sensor.measure(basis_matrix, candidates, column=basis_index)
                     candidate_position = int(np.argmax(np.abs(measurements)))
                     local_index = int(candidates[candidate_position])
                     scaling = float(measurements[candidate_position])
@@ -360,24 +255,20 @@ class GEIMTrainer:
                     sensor_local_indices[basis_index] = local_index
                     sensor_field_paths.append(field_path)
                     sensor_snapshot_ids.append(str(training_result["snapshot_ids"][snapshot_index]))
-                    sensor_types.append(sensor_type)
+                    sensor_types.append(sensor.kind)
                     scaling_factors[basis_index] = scaling
-                    region = layout["region"]
-                    sensor_coordinates[basis_index] = training_result["mesh"][region]["centroids"][local_index]
+                    sensor_coordinates[basis_index] = sensor.mesh["centroids"][local_index]
 
-                    self._update_interpolation_matrix(
-                        interpolation_matrix, basis_matrix, basis_index, sensor_field_paths,
-                        sensor_local_indices, sensor_types, scaling_factors, field_layout,
-                        training_result, resolved_definitions
-                    )
-                    active_matrix = interpolation_matrix[: basis_index + 1, : basis_index + 1]
-                    if not np.all(np.isfinite(active_matrix)):
+                    # Hierarchical GEIM fills one new row. Each entry is the
+                    # new sensor reading on an earlier basis, divided by its scale.
+                    for j in range(basis_index + 1):
+                        reading = sensor.measure(basis_matrix, local_index, column=j)
+                        interpolation_matrix[basis_index, j] = reading / scaling
+                    if not np.all(np.isfinite(interpolation_matrix[basis_index])):
                         raise ValueError("Interpolation matrix contains nonfinite values.")
 
                     self._update_residuals(
-                        residuals, basis_matrix, basis_index, field_path, local_index, sensor_type,
-                        scaling, layout, training_result, resolved_definitions[field_path],
-                        number_of_rows, number_of_snapshots,
+                        residuals, basis_matrix, basis_index, sensor, local_index, scaling
                     )
                     self._apply_dead_radius(
                         working_candidates, working_masks, field_layout, training_result,
@@ -385,33 +276,25 @@ class GEIMTrainer:
                     )
                     logger.info("GEIM basis %d/%d selected %s at cell %d.", basis_index + 1, self.rank, field_path, local_index)
 
-                self._write_model(
-                    model_file, training_result, field_layout, resolved_definitions, basis_matrix,
-                    interpolation_matrix, scaling_factors, sensor_field_indices, sensor_snapshot_indices,
-                    sensor_local_indices, sensor_coordinates, sensor_field_paths, sensor_snapshot_ids,
-                    sensor_types,
-                )
-        finally:
-            if source_file is not None:
-                source_file.close()
-            if workspace_path.exists():
-                workspace_path.unlink()
-
-        return {
-            "model_path": model_path,
-            "trained_rank": self.rank,
-            "observable_fields": list(self.observable_fields),
-            "sensor_definitions": resolved_definitions,
-            "sensor_field_indices": sensor_field_indices,
-            "sensor_field_paths": sensor_field_paths,
-            "sensor_snapshot_indices": sensor_snapshot_indices,
-            "sensor_snapshot_ids": sensor_snapshot_ids,
-            "sensor_local_indices": sensor_local_indices,
-            "sensor_coordinates": sensor_coordinates,
-            "sensor_types": sensor_types,
-            "scaling_factors": scaling_factors,
-            "interpolation_matrix": interpolation_matrix,
-        }
+                summary = {
+                    "model_path": model_path,
+                    "trained_rank": self.rank,
+                    "observable_fields": list(self.observable_fields),
+                    "sensor_definitions": resolved_definitions,
+                    "sensor_field_indices": sensor_field_indices,
+                    "sensor_field_paths": sensor_field_paths,
+                    "sensor_snapshot_indices": sensor_snapshot_indices,
+                    "sensor_snapshot_ids": sensor_snapshot_ids,
+                    "sensor_local_indices": sensor_local_indices,
+                    "sensor_coordinates": sensor_coordinates,
+                    "sensor_types": sensor_types,
+                    "scaling_factors": scaling_factors,
+                    "interpolation_matrix": interpolation_matrix,
+                    "condition_numbers": check_interpolation(interpolation_matrix),
+                }
+                self._write_model(model_file, training_result, summary)
+            staged_model.replace(model_path)
+        return summary
 
     def _validate_result(self, result: dict[str, object], label: str) -> None:
         """Check the small result-dictionary contract GEIM actually consumes."""
@@ -450,8 +333,11 @@ class GEIMTrainer:
                         f"expected {result['shape']}."
                     )
 
-        if np.asarray(result["volume_weights"]).shape != (rows,):
+        weights = np.asarray(result["volume_weights"])
+        if weights.shape != (rows,):
             raise ValueError(f"{label} volume_weights must have shape ({rows},).")
+        if not np.all(np.isfinite(weights) & (weights > 0)):
+            raise ValueError(f"{label} volume_weights must be finite and strictly positive.")
         if np.asarray(result["snapshot_mask"]).shape != (rows,):
             raise ValueError(f"{label} snapshot_mask must have shape ({rows},).")
 
@@ -497,35 +383,6 @@ class GEIMTrainer:
         if missing:
             raise ValueError(f"Observable fields are absent from the matrix layout: {missing}")
 
-    def _resolve_sensor_definitions(self, layout: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
-        """Infer or validate plain sensor dictionaries against stored field types."""
-        definitions: dict[str, dict[str, object]] = {}
-        for field_path in self.observable_fields:
-            field_type = layout[field_path]["field_type"]
-            definition = dict(self.sensor_definitions.get(field_path, {}))
-            sensor_type = definition.get("type")
-            if sensor_type is None:
-                sensor_type = "vector_magnitude" if field_type == "vector_components" else "point"
-            if sensor_type not in {"point", "vector_magnitude", "volume_average", "gaussian"}:
-                raise ValueError(f"Sensor type for '{field_path}' is invalid: {sensor_type!r}")
-            if sensor_type == "point" and field_type == "vector_components":
-                raise ValueError(f"Point sensor for '{field_path}' cannot evaluate full vector components.")
-            if sensor_type == "vector_magnitude" and field_type not in {"vector_components", "vector_magnitude"}:
-                raise ValueError(f"Vector-magnitude sensor for '{field_path}' requires a vector field.")
-            if sensor_type == "volume_average":
-                radius = definition.get("radius")
-                if field_type not in {"scalar", "vector_magnitude"} or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
-                    raise ValueError(f"Volume-average sensor for '{field_path}' needs a scalar/magnitude field and positive radius.")
-            if sensor_type == "gaussian":
-                sigma = definition.get("sigma")
-                if field_type not in {"scalar", "vector_magnitude"} or not isinstance(sigma, (int, float)) or not math.isfinite(sigma) or sigma <= 0:
-                    raise ValueError(f"Gaussian sensor for '{field_path}' needs a scalar/magnitude field and positive finite sigma.")
-            definitions[field_path] = {"type": sensor_type, **definition}
-        unknown = set(self.sensor_definitions) - set(self.observable_fields)
-        if unknown:
-            raise ValueError(f"sensor_definitions has non-observable fields: {sorted(unknown)}")
-        return definitions
-
     def _prepare_candidates(self, result: dict[str, object], layout: dict[str, dict[str, object]], supplied: dict[str, np.ndarray] | None) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Build candidates from copied masks keyed by field path.
 
@@ -566,7 +423,10 @@ class GEIMTrainer:
         for column in range(columns):
             for start in range(0, rows, self.row_chunk_size):
                 stop = min(start + self.row_chunk_size, rows)
-                target[start:stop, column] = source[start:stop, column]
+                block = source[start:stop, column]
+                if not np.isfinite(block).all():
+                    raise ValueError(f"Training snapshot column {column} contains nonfinite values.")
+                target[start:stop, column] = block
 
     def _copy_column(self, source: Any, source_column: int, target: Any, target_column: int, rows: int) -> None:
         """Copy one basis column in chunks to keep the largest array bounded."""
@@ -628,127 +488,20 @@ class GEIMTrainer:
                 norms[field_index, snapshot_index] = norm_value
         return norms
 
-
-    def _update_interpolation_matrix(
-        self,
-        interpolation: np.ndarray,
-        basis: Any,
-        basis_index: int,
-        field_paths: list[str],
-        local_indices: np.ndarray,
-        sensor_types: list[str],
-        scalings: np.ndarray,
-        layout: dict[str, dict[str, object]],
-        result: dict[str, object],
-        definitions: dict[str, dict[str, object]],
-    ) -> None:
-        """Fill the newest row of the hierarchical GEIM interpolation matrix.
-
-        Row ``i`` represents sensor ``i`` and column ``j`` represents basis
-        function ``j``. Each entry is
-
-            interpolation[i, j] = sensor_i(basis_j) / scaling_factor_i
-
-        Hierarchical residual construction makes every new basis vanish at all
-        previously selected sensors. Therefore entries above the diagonal are zero,
-        and only the newest row needs to be evaluated explicitly.
-
-        For a newly selected basis with index ``m``, this method fills
-
-            interpolation[m, 0],
-            interpolation[m, 1],
-            ...,
-            interpolation[m, m].
-
-        This produces a lower-triangular interpolation matrix.
-        """
-
-        # The only row that is new at this GEIM iteration is the row belonging
-        # to the newly selected sensor.
-        row = basis_index
-
-        # The new sensor must be evaluated on every basis selected so far.
-        # These are basis columns 0 through basis_index, inclusive.
-        for column in range(basis_index + 1):
-
-            # Sensor ``row`` belongs to this observable field.
-            field_path = field_paths[row]
-
-            # The field layout tells us where this field is stored inside the
-            # complete snapshot/basis vector.
-            info = layout[field_path]
-
-            # Extract this field from basis function ``column``.
-            values = np.asarray(
-                basis[
-                    int(info["start"]):int(info["stop"]),
-                    column,
-                ]
-            )
-
-            # Evaluate sensor ``row`` on basis function ``column`` and normalize
-            # by the scaling factor associated with that sensor.
-            interpolation[row, column] = (
-                _evaluate_one_sensor(
-                    values,
-                    int(local_indices[row]),
-                    info,
-                    sensor_types[row],
-                    result,
-                    definitions[field_path],
-                )
-                / scalings[row]
-            )
-
-    def _measurement_vector(self, matrix: Any, snapshot_index: int, basis_index: int, field_paths: list[str], local_indices: np.ndarray, sensor_types: list[str], scalings: np.ndarray, layout: dict[str, dict[str, object]], result: dict[str, object], definitions: dict[str, dict[str, object]]) -> np.ndarray:
-        """Form normalized GEIM measurements for one original or residual column."""
-        measurements = np.empty(basis_index + 1, dtype=float)
-        for sensor_index in range(basis_index + 1):
-            path = field_paths[sensor_index]
-            info = layout[path]
-            values = np.asarray(matrix[int(info["start"]):int(info["stop"]), snapshot_index])
-            measurements[sensor_index] = _evaluate_one_sensor(
-                values, int(local_indices[sensor_index]), info,
-                sensor_types[sensor_index], result, definitions[path],
-            ) / scalings[sensor_index]
-        return measurements
-
     def _update_residuals(
         self,
         residuals: Any,
         basis: Any,
         basis_index: int,
-        field_path: str,
-        sensor_local_index: int,
-        sensor_type: str,
+        sensor: Sensor,
+        cell: int,
         scaling_factor: float,
-        field_layout_entry: dict[str, object],
-        training_result: dict[str, object],
-        sensor_definition: dict[str, object],
-        number_of_rows: int,
-        number_of_snapshots: int,
     ) -> None:
-        """Subtract the newest basis from each current hierarchical residual.
-
-        The recurrence is R_m(f) = R_(m-1)(f) - c_m(f) q_m, with
-        c_m(f) equal to the selected sensor on the current residual divided by
-        the selected basis scaling factor. Only this new basis is subtracted;
-        earlier hierarchical contributions are already present in the residual.
-        """
-        field_start = int(field_layout_entry["start"])
-        field_stop = int(field_layout_entry["stop"])
+        """Subtract the new basis contribution from each residual column."""
+        number_of_rows, number_of_snapshots = residuals.shape
         for snapshot_index in range(number_of_snapshots):
-            field_residual = np.asarray(
-                residuals[field_start:field_stop, snapshot_index]
-            )
-            coefficient = _evaluate_one_sensor(
-                field_residual,
-                sensor_local_index,
-                field_layout_entry,
-                sensor_type,
-                training_result,
-                sensor_definition,
-            ) / scaling_factor
+            reading = sensor.measure(residuals, cell, column=snapshot_index)
+            coefficient = reading / scaling_factor
             for start in range(0, number_of_rows, self.row_chunk_size):
                 stop = min(start + self.row_chunk_size, number_of_rows)
                 residuals[start:stop, snapshot_index] -= (
@@ -770,25 +523,38 @@ class GEIMTrainer:
             if self.apply_active_mask_to_norm:
                 masks[path] &= np.linalg.norm(centroids - coordinate, axis=1) > self.dead_radius
 
-    def _write_model(self, file: Any, result: dict[str, object], layout: dict[str, dict[str, object]], definitions: dict[str, dict[str, object]], basis: Any, interpolation: np.ndarray, scalings: np.ndarray, field_indices: np.ndarray, snapshot_indices: np.ndarray, local_indices: np.ndarray, coordinates: np.ndarray, field_paths: list[str], snapshot_ids: list[str], sensor_types: list[str]) -> None:
-        """Store portable GEIM metadata and arrays in the open permanent model file."""
+    def _write_model(self, file: Any, result: dict, summary: dict) -> None:
+        """Save the same sensor choices returned by fit alongside the basis."""
+        layout = result["field_layout"]
         attributes = {
-            "algorithm_name": "SensorFOAM GEIM", "format_version": "1", "trained_rank": self.rank,
-            "number_of_degrees_of_freedom": result["shape"][0], "number_of_training_snapshots": result["shape"][1],
-            "matrix_orientation": "degrees_of_freedom_by_snapshots", "norm": self.norm,
+            "algorithm_name": "SensorFOAM GEIM",
+            "format_version": "1",
+            "trained_rank": self.rank,
+            "number_of_degrees_of_freedom": result["shape"][0],
+            "number_of_training_snapshots": result["shape"][1],
+            "matrix_orientation": "degrees_of_freedom_by_snapshots",
+            "norm": self.norm,
             "apply_active_mask_to_norm": self.apply_active_mask_to_norm,
-            "dead_radius": -1.0 if self.dead_radius is None else self.dead_radius, "dead_radius_scope": self.dead_radius_scope,
-            "zero_tolerance": self.zero_tolerance, "active_mask_meaning": "True means active or eligible",
+            "dead_radius": -1.0 if self.dead_radius is None else self.dead_radius,
+            "dead_radius_scope": self.dead_radius_scope,
+            "zero_tolerance": self.zero_tolerance,
+            "active_mask_meaning": "True means active or eligible",
             "sensor_field_indices_meaning": "index into the complete field_layout ordering",
-            "field_layout_json": json.dumps(layout), "observable_fields_json": json.dumps(self.observable_fields),
-            "all_field_paths_json": json.dumps(list(layout)), "sensor_definitions_json": json.dumps(definitions),
+            "field_layout_json": json.dumps(layout),
+            "observable_fields_json": json.dumps(self.observable_fields),
+            "all_field_paths_json": json.dumps(list(layout)),
+            "sensor_definitions_json": json.dumps(summary["sensor_definitions"]),
             "training_snapshot_ids_json": json.dumps(result["snapshot_ids"]),
         }
-        for key, value in attributes.items():
-            file.attrs[key] = value
-        h5py = _h5py()
-        for name, values in {"interpolation_matrix": interpolation, "scaling_factors": scalings, "sensor_field_indices": field_indices, "sensor_snapshot_indices": snapshot_indices, "sensor_local_indices": local_indices, "sensor_coordinates": coordinates}.items():
-            file.create_dataset(name, data=values)
+        file.attrs.update(attributes)
+        for key in (
+            "interpolation_matrix", "scaling_factors", "sensor_field_indices",
+            "sensor_snapshot_indices", "sensor_local_indices", "sensor_coordinates",
+        ):
+            file.create_dataset(key, data=summary[key])
+        for key in ("sensor_field_paths", "sensor_snapshot_ids", "sensor_types"):
+            file.create_dataset(key, data=summary[key], dtype=_h5py().string_dtype())
+
         # These are initial effective masks, saved before temporary dead-radius
         # pruning, so the model records its reproducible training domain.
         file.attrs["training_field_masks_meaning"] = (
@@ -804,9 +570,6 @@ class GEIMTrainer:
             dataset = masks_group.create_dataset(f"field_{index:03d}", data=effective_mask)
             dataset.attrs["field_path"] = field_path
             dataset.attrs["region"] = "" if entry["region"] is None else entry["region"]
-        text_dtype = h5py.string_dtype()
-        for name, values in {"sensor_field_paths": field_paths, "sensor_snapshot_ids": snapshot_ids, "sensor_types": sensor_types}.items():
-            file.create_dataset(name, data=np.asarray(values, dtype=text_dtype))
 
 
 class GEIMReconstructor:
@@ -826,60 +589,67 @@ class GEIMReconstructor:
             self.trained_rank = int(file.attrs["trained_rank"])
             self.field_layout = json.loads(file.attrs["field_layout_json"])
             self.sensor_definitions = json.loads(file.attrs["sensor_definitions_json"])
-            self.sensor_field_paths = [item.decode() if isinstance(item, bytes) else str(item) for item in file["sensor_field_paths"][:]]
+            self.sensor_field_paths = file["sensor_field_paths"].asstr()[:].tolist()
             self.sensor_local_indices = file["sensor_local_indices"][:]
-            self.sensor_types = [item.decode() if isinstance(item, bytes) else str(item) for item in file["sensor_types"][:]]
+            self.sensor_types = file["sensor_types"].asstr()[:].tolist()
             self.scaling_factors = file["scaling_factors"][:]
             self.interpolation_matrix = file["interpolation_matrix"][:]
             self.row_chunk_size = file["basis_matrix"].chunks[0]
 
-    def reconstruct(self, testing_result: dict[str, object], rank: int, storage: str = "same", output_path: str | Path | None = None, overwrite: bool = False) -> dict[str, object]:
-        """Reconstruct every testing snapshot with fixed GEIM choices.
+    def measure(self, testing_result: dict, rank: int) -> np.ndarray:
+        """Return normalized readings with shape (rank, number of snapshots).
 
-        Offline training has already selected the sensor locations and types,
-        basis functions, scaling factors, and interpolation matrix. The online
-        phase does not search for new sensors. For each testing snapshot column,
-        this method evaluates the stored sensors, normalizes by the stored
-        scaling factors, solves the GEIM interpolation system for coefficients,
-        and combines the stored basis functions into a complete state.
+        Reconstruction and noise analysis use this same matrix. The first
+        row corresponds to the first selected sensor. Each row is divided
+        by the scaling factor learned during training.
+        """
+        if (isinstance(rank, bool) or not isinstance(rank, (int, np.integer))
+                or not 1 <= rank <= self.trained_rank):
+            raise ValueError(f"rank must be between 1 and trained rank {self.trained_rank}.")
+        self._validate_testing_result(testing_result)
+        fields = self.sensor_field_paths[:rank]
+        sensors = {
+            field: Sensor(testing_result, field, self.sensor_definitions[field])
+            for field in set(fields)
+        }
+        columns = testing_result["shape"][1]
+        readings = np.empty((rank, columns))
+        on_disk = testing_result["storage"] == "hdf5"
+        source = _h5py().File(testing_result["hdf5_path"], "r") if on_disk else nullcontext()
+        with source as file:
+            matrix = file["data"] if on_disk else testing_result["matrix"]
+            for i, field in enumerate(fields):
+                cell = self.sensor_local_indices[i]
+                sensor = sensors[field]
+                # Read one state at a time from disk, even for spatial averages.
+                if on_disk:
+                    for column in range(columns):
+                        readings[i, column] = sensor.measure(matrix, cell, column=column)
+                else:
+                    readings[i] = sensor.measure(matrix, cell)
+        if not np.isfinite(readings).all():
+            raise ValueError("Testing measurements must be finite.")
+        return readings / self.scaling_factors[:rank, None]
 
-        Offline phase: training snapshots choose sensors and basis functions.
-        Online phase: those choices stay fixed while previously unseen testing
-        snapshots provide measurements only. The requested rank uses the first
-        rank sensors, scaling factors, interpolation rows and columns, and
-        basis functions. It must be between one and trained_rank.
+    def reconstruct(
+        self,
+        testing_result: dict,
+        rank: int,
+        storage: str = "same",
+        output_path: str | Path | None = None,
+        overwrite: bool = False,
+    ) -> dict:
+        """Reconstruct all fields using the first rank trained measurements.
 
-        Args:
-            testing_result: SnapshotMatrixBuilder testing-result dictionary.
-            rank: Number of leading trained GEIM terms to use.
-            storage: same uses testing storage; memory returns a NumPy matrix;
-                hdf5 writes a data dataset with orientation
-                (degrees_of_freedom, snapshots).
-            output_path: Required destination when storage is hdf5.
-            overwrite: Allows replacement of an existing reconstruction output.
-
-        The HDF5 testing database and trained GEIM model are inputs. A separate
-        reconstruction file is the output. HDF5 write mode truncates a file
-        immediately, so output_path cannot be either input path even when
-        overwrite is true. Solving the interpolation system directly is more
-        reliable than explicitly calculating a matrix inverse.
-
-        Returns:
-            A plain dictionary containing storage, matrix for memory output,
-            hdf5_path for HDF5 output, shape, snapshot_ids, rank, and model_path.
-
-        Raises:
-            ValueError: Invalid rank or storage, incompatible testing metadata,
-                or an output path that collides with an input.
-            FileExistsError: A legitimate reconstruction output already exists
-                while overwrite is false.
+        By default the output uses the input storage. For HDF5 output,
+        provide a destination distinct from the model and snapshot files.
+        Only the small measurement matrix and a chunk of the basis need to
+        be held in memory while reconstructing a disk-backed result.
         """
         h5py = _h5py()
-        if not 1 <= rank <= self.trained_rank:
-            raise ValueError(f"rank must be between 1 and trained rank {self.trained_rank}.")
         if storage not in {"same", "memory", "hdf5"}:
             raise ValueError("storage must be 'same', 'memory', or 'hdf5'.")
-        self._validate_testing_result(testing_result)
+        readings = self.measure(testing_result, rank)
         selected_storage = testing_result["storage"] if storage == "same" else storage
         rows, columns = testing_result["shape"]
         if selected_storage == "hdf5":
@@ -909,23 +679,28 @@ class GEIMReconstructor:
             destination = None
             output_file = None
             output_matrix = np.empty((rows, columns), dtype=float)
-        source_file = h5py.File(testing_result["hdf5_path"], "r") if testing_result["storage"] == "hdf5" else None
-        source = source_file["data"] if source_file is not None else testing_result["matrix"]
         try:
             with h5py.File(self.model_path, "r") as model:
                 basis = model["basis_matrix"]
                 for column in range(columns):
-                    measurements = self._measure_column(source, column, rank, testing_result)
-                    coefficients = np.linalg.solve(self.interpolation_matrix[:rank, :rank], measurements)
+                    coefficients = np.linalg.solve(
+                        self.interpolation_matrix[:rank, :rank], readings[:, column]
+                    )
                     for start in range(0, rows, self.row_chunk_size):
                         stop = min(start + self.row_chunk_size, rows)
                         output_matrix[start:stop, column] = basis[start:stop, :rank] @ coefficients
         finally:
-            if source_file is not None:
-                source_file.close()
             if output_file is not None:
                 output_file.close()
-        return {"storage": selected_storage, "matrix": output_matrix if selected_storage == "memory" else None, "hdf5_path": destination, "shape": (rows, columns), "snapshot_ids": testing_result["snapshot_ids"], "rank": rank, "model_path": self.model_path}
+        return {
+            "storage": selected_storage,
+            "matrix": output_matrix if selected_storage == "memory" else None,
+            "hdf5_path": destination,
+            "shape": (rows, columns),
+            "snapshot_ids": testing_result["snapshot_ids"],
+            "rank": rank,
+            "model_path": self.model_path,
+        }
 
     def _validate_testing_result(self, result: dict[str, object]) -> None:
         """Check row count, field layout, and mesh cell counts against model metadata."""
@@ -956,16 +731,3 @@ class GEIMReconstructor:
                     f"Testing mesh volumes for sensor field '{field_path}' "
                     f"must have shape ({number_of_cells},)."
                 )
-
-    def _measure_column(self, matrix: Any, column: int, rank: int, result: dict[str, object]) -> np.ndarray:
-        """Evaluate stored sensors for one testing column and normalize measurements."""
-        measurements = np.empty(rank, dtype=float)
-        for index in range(rank):
-            path = self.sensor_field_paths[index]
-            layout = result["field_layout"][path]
-            values = np.asarray(matrix[int(layout["start"]):int(layout["stop"]), column])
-            measurements[index] = _evaluate_one_sensor(
-                values, int(self.sensor_local_indices[index]), layout,
-                self.sensor_types[index], result, self.sensor_definitions[path],
-            ) / self.scaling_factors[index]
-        return measurements

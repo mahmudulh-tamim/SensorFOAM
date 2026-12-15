@@ -1,0 +1,2 @@
+# The paper and the short lessons use the same environment.
+-r ../requirements.txt

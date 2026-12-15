@@ -1,0 +1,8 @@
+include CITATION.cff CHANGELOG.md CONTRIBUTING.md
+include src/sensorfoam/README.md
+include examples/*.py examples/*.md examples/requirements.txt examples/0?_*.ipynb
+include examples/paper_reproduction/README.md examples/paper_reproduction/requirements.txt
+include examples/paper_reproduction/paper_results.ipynb
+include test_data/README.md test_data/download_example_data.py test_data/prepare_legacy_data.py
+recursive-include tests *.py *.md
+global-exclude *.py[cod]
