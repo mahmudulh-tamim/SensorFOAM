@@ -7,14 +7,24 @@ and ends with an experiment you can try.
 ## Start here
 
 From the SensorFOAM repository root, use Git and Python 3.10 or newer.
-The following commands use a POSIX shell. If the paper environment is already
-installed, activate it and skip the installation step.
+The following commands use a POSIX shell. The lessons and the paper share
+one environment.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r examples/requirements.txt
 jupyter lab examples/01_snapshot_management.ipynb
+```
+
+The requirements pin the [upstream FluidFoam merge](https://github.com/fluiddyn/fluidfoam/pull/85)
+that adds wedge projection and named mesh regions. If you installed the
+previous fork, activate that environment and run the following commands once.
+Both builds report version `0.4.0`, so pip may otherwise keep the older build.
+
+```bash
+python -m pip uninstall -y fluidfoam
+python -m pip install -r examples/requirements.txt
 ```
 
 Select the Python kernel from this environment and choose **Run All Cells**.
@@ -32,7 +42,7 @@ For a first calculation without Jupyter, run
 | [01 · Snapshots](01_snapshot_management.ipynb) | How do I hold out a whole case? | `SnapshotManager` |
 | [02 · Matrices](02_snapshot_matrix.ipynb) | How do I read one field from memory or HDF5? | `SnapshotMatrixBuilder`, `read_snapshot_matrix` |
 | [03 · POD](03_pod.ipynb) | How many modes capture 95% of the training energy? | `PODCalculator` |
-| [04 · GEIM](04_geim.ipynb) | What can I reconstruct with four temperature readings? | `GEIMTrainer`, `GEIMReconstructor` |
+| [04 · GEIM](04_geim.ipynb) | What can I reconstruct with four temperature readings? | `GEIMTrainer`, `GEIMReconstructor`, `GEIMErrorAnalysis` |
 | [05 · DGEIM](05_dgeim.ipynb) | How do measured rows determine POD coefficients? | `DGEIM` |
 | [06 · Placement constraints](06_sensor_constraints.ipynb) | What happens when sensors can only go upstream? | `SnapshotMatrixBuilder.mask_fields` |
 | [07 · Measurement noise](07_noise_sensitivity.ipynb) | When does sensor noise dominate interpolation error? | `NoiseSensitivityAnalyzer` |
@@ -61,7 +71,4 @@ See the [expected directory layout](../README.md#expected-case-layout).
 ## Continue with the paper
 
 The [paper workflow](paper_reproduction/README.md) uses real multi-region
-cases, a separate dataset and the same Python environment. The example
-requirements temporarily use the
-[FluidFoam fork's mesh branch](https://github.com/mahmudulh-tamim/fluidfoam/tree/feature/meshvisu-boundary-projection).
-The paper guide records the tested commit.
+cases, a separate dataset and the same Python environment.

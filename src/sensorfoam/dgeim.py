@@ -300,7 +300,7 @@ class DGEIM(PODCalculator):
 
         Returns:
             Dictionary containing physical ``matrix``, processed reconstruction,
-            interpolation coefficients, and the rank actually used.
+            interpolation coefficients, rank, and snapshot metadata for error analysis.
 
         Raises:
             RuntimeError: If the DGEIM object is not fitted.
@@ -329,9 +329,14 @@ class DGEIM(PODCalculator):
         except np.linalg.LinAlgError as exc:
             raise ValueError("Selected DGEIM interpolation matrix is singular during reconstruction.") from exc
         reconstructed_processed = self.basis_matrix[:, :reconstruction_rank] @ coefficients
-        return {
+        result = {
+            "storage": "memory",
+            "shape": expected_shape,
             "matrix": self._restore_snapshots(reconstructed_processed),
             "processed_matrix": reconstructed_processed,
             "coefficients": coefficients,
             "rank": reconstruction_rank,
         }
+        if "snapshot_ids" in testing_result:
+            result["snapshot_ids"] = list(testing_result["snapshot_ids"])
+        return result

@@ -25,8 +25,8 @@ four observations recover two fields. Then [lesson 9](examples/09_sensors.ipynb)
 shows how a sensor's footprint changes the readings and reconstruction.
 Both notebooks run independently.
 
-Use `from sensorfoam import ...` for snapshot handling, POD, GEIM, DGEIM and
-noise analysis. Plotting tools are in `sensorfoam.visualization`.
+Use `from sensorfoam import ...` for snapshot handling, POD, GEIM, DGEIM,
+error analysis and noise analysis. Plotting tools are in `sensorfoam.visualization`.
 
 ## Reproduce the paper
 
@@ -236,6 +236,22 @@ GEIMReconstructor for online reconstruction. They accept the existing snapshot
 result dictionaries, support memory and HDF5 matrices, and store trained models
 in HDF5. See the [paper workflow](examples/paper_reproduction/README.md)
 for a complete example with error analysis, sensor placement and noise sensitivity.
+
+## Compare a reconstruction with the best fit in its basis
+
+```python
+from sensorfoam.analysis import GEIMErrorAnalysis
+
+analysis = GEIMErrorAnalysis(test, fit["model_path"])
+errors = analysis.reconstruction_errors(prediction)
+projection = analysis.projection_errors(rank=4)
+print(errors["global"]["relative_stats"]["mean"])
+print(projection["global"]["relative_stats"]["mean"])
+```
+
+[Lesson 4](examples/04_geim.ipynb) runs this comparison on six snapshots.
+The [analysis guide](src/sensorfoam/README.md#error-analysis) covers field
+statistics, reporting masks, rank sweeps and in-memory bases.
 
 ## Cite and contribute
 

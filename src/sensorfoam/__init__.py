@@ -4,7 +4,7 @@ Plotting tools live in sensorfoam.visualization so importing the numerical
 API does not require a plotting environment.
 """
 
-from .analysis import NoiseSensitivityAnalyzer
+from .analysis import BasisErrorAnalysis, ErrorAnalysis, GEIMErrorAnalysis, NoiseSensitivityAnalyzer
 from .decomposition import PODCalculator
 from .dgeim import DGEIM
 from .geim import GEIMReconstructor, GEIMTrainer
@@ -20,5 +20,8 @@ __all__ = [
     "GEIMTrainer",
     "GEIMReconstructor",
     "DGEIM",
+    "ErrorAnalysis",
+    "BasisErrorAnalysis",
+    "GEIMErrorAnalysis",
     "NoiseSensitivityAnalyzer",
 ]

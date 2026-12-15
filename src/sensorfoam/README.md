@@ -149,10 +149,72 @@ $1/\sqrt{\epsilon}$ and rejects singular values at or below
 $r\epsilon$ times the largest. The warning is a sensitivity heuristic.
 Compare held-out errors and noise amplification before choosing a rank.
 DGEIM also excludes modes below the numerical rank of the training data.
-The paper notebook computes the best weighted fit with a chunked QR
+The error analysis module computes the best weighted fit with a chunked QR
 reduction and a column-scaled least-squares solve. At a fixed rank its
 global weighted projection error should be no larger than the interpolation
 error, up to rounding.
+
+## Error analysis
+
+Suppose a two-cell field has reference values 3 and 4, both cell volumes
+are one, and the prediction is 0 and 4. The error norm is 3. The reference
+norm is 5, so the relative error is 0.6. The analyzer repeats this calculation
+for each snapshot before summarizing the distribution.
+
+[Lesson 4](../../examples/04_geim.ipynb) compares the error of sensor-based
+reconstruction with the best weighted fit in the same span. Starting with
+a fitted GEIM model and a test result, use
+
+```python
+from sensorfoam.analysis import GEIMErrorAnalysis
+
+analysis = GEIMErrorAnalysis(test, model.model_path)
+ranks = [1, 2, 4]
+predictions = {r: model.reconstruct(test, rank=r, storage="memory") for r in ranks}
+errors = analysis.analyze_reconstructions(predictions)
+projections = analysis.analyze_projections(ranks)
+
+print(errors[4]["fields"]["T"]["relative_stats"]["q95"])
+print(projections[4]["global"]["relative_stats"]["mean"])
+```
+
+For one rank use `reconstruction_errors(prediction)` or
+`projection_errors(rank)`. Each returns `fields` keyed by field path and
+a `global` report. Each report includes `absolute` and `relative` arrays in
+snapshot order. The `absolute_stats` and `relative_stats` dictionaries
+contain mean, median, maximum and requested quantiles (q05, q50 and q95 by
+default). Relative errors with reference norm at or below `zero_tolerance`
+are NaN and excluded from summaries. If no values remain, the statistics
+are NaN. The reference data must remain unchanged during analysis.
+
+The default field norm is volume-weighted L2. With `norm="linf"`, each
+field uses the largest absolute entry. In both cases the global norm is
+the square root of the sum of squared field norms. Global relative error
+divides the global error norm by the global reference norm. The default
+report includes every cell. With `use_active_masks=True` the reporting
+domain uses the reference region and field mask intersection, repeated for
+each vector component. Use identical reporting domains to compare placements.
+
+Projection minimizes the volume-weighted squared error across the entire
+reporting domain. The lower bound applies to the global weighted L2 error,
+not necessarily to individual fields or maximum errors. The projection's
+`condition_number` describes the column-scaled weighted basis. The fitted
+model's `condition_numbers` describe its interpolation systems.
+
+### Other linear bases
+
+`BasisErrorAnalysis(test, basis)` accepts a dense matrix with one basis
+vector per column. The rows must already match the physical state units
+and ordering. For example, use `fit["pod_modes"]` from a POD or DGEIM fit
+with `center=False` and `scale_fields=False`. Centered modes alone omit
+the training mean. Scaled modes also require conversion back to physical
+units. To evaluate a DGEIM reconstruction use its physical result directly
+with `reconstruction_errors`.
+
+Both classes inherit from `ErrorAnalysis`. To support a different basis
+store, implement `_open_basis()` as a context manager yielding a matrix
+that supports row and column slicing. The base class reads up to
+`row_chunk_size` rows at once and shares all scoring and projection logic.
 
 ## Noise and plots
 

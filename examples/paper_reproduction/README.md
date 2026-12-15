@@ -25,15 +25,11 @@ source .venv/bin/activate
 python -m pip install -r examples/paper_reproduction/requirements.txt
 ```
 
-**Temporary FluidFoam dependency.** The paper requirements install SensorFOAM
-with the `examples` dependencies and the
-[`feature/meshvisu-boundary-projection` branch of the FluidFoam fork](https://github.com/mahmudulh-tamim/fluidfoam/tree/feature/meshvisu-boundary-projection).
-The plotter needs `MeshVisu(region=...)` for the two regional wedge meshes.
-The branch can change. To repeat the tested run after it moves, replace the
-branch name after the final `@` in [`examples/requirements.txt`](../requirements.txt) with the tested commit
-[`327b072ec6eabff0dc1fb3cdb021bd73d33bd337`](https://github.com/mahmudulh-tamim/fluidfoam/commit/327b072ec6eabff0dc1fb3cdb021bd73d33bd337)
-and install in a new environment. The core package keeps its standard
-FluidFoam dependency.
+The [shared requirements](../requirements.txt) pin upstream FluidFoam
+to [`170fb46`](https://github.com/fluiddyn/fluidfoam/commit/170fb46611588a0715ac07704f56e319039a3970).
+This version lets `MeshVisu` project the wedge meshes in `fluidRegion`
+and `neutroRegion`. If you used the previous fork, follow the
+[one-time environment update](../README.md#start-here) and restart the kernel.
 
 ## 2. Prepare the full dataset once
 
@@ -115,6 +111,10 @@ The interpolation system became more sensitive to perturbations. This
 comparison alone cannot establish the cause of the error increase. To
 select a rank for a new predictive study, tune it on a separate validation
 set and reserve the test set for final evaluation.
+
+The notebook imports [GEIMErrorAnalysis](../../src/sensorfoam/analysis/error_analysis.py)
+for all four placement experiments. Each uses the complete reference domain
+so the masks change sensor eligibility while preserving the comparison.
 
 The projection uses a volume-weighted QR reduction followed by a
 column-scaled least-squares solve. See the [method guide](../../src/sensorfoam/README.md)

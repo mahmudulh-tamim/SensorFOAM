@@ -1,4 +1,4 @@
 # Run from the SensorFOAM checkout.
 -e .[examples]
-# Temporary until upstream MeshVisu supports regional wedge meshes.
-fluidfoam @ git+https://github.com/mahmudulh-tamim/fluidfoam.git@feature/meshvisu-boundary-projection
+# FluidFoam PR #85 adds named regions and wedge projection to MeshVisu.
+fluidfoam @ git+https://github.com/fluiddyn/fluidfoam.git@170fb46611588a0715ac07704f56e319039a3970

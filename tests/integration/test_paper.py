@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from sensorfoam import (
+    GEIMErrorAnalysis,
     GEIMReconstructor,
     GEIMTrainer,
     NoiseSensitivityAnalyzer,
@@ -24,18 +25,47 @@ OBSERVABLES = [PRESSURE, THERMAL, FAST, TEMPERATURE]
 
 
 @pytest.fixture(scope="module")
-def paper_model(tmp_path_factory):
-    """Read all 200 snapshots once and share one rank-16 fit across the checks."""
+def paper_manager():
     default = Path(__file__).resolve().parents[2] / "test_data/msfr/case_space"
     source = Path(os.environ.get("SENSORFOAM_CASE_SPACE", default)).expanduser()
     if not source.is_dir():
         pytest.fail(f"Missing case_space at {source}. See tests/README.md for setup.")
+    return SnapshotManager(source)
 
-    manager = SnapshotManager(source)
+
+def test_regional_wedge_projection(paper_manager):
+    """Both regions share the same planar mesh in the paper figures."""
+    from matplotlib import rc_context
+    from matplotlib.figure import Figure
+
+    from sensorfoam.visualization import MeshVisualizer2D
+
+    fields = [{"path": TEMPERATURE}, {"path": FAST}]
+    mesh = SnapshotMatrixBuilder(fields=fields, storage="memory").build(
+        paper_manager.snapshots[:1], "test"
+    )
+    with rc_context():
+        view = MeshVisualizer2D(
+            paper_manager, mesh, orientation="yz", geometry_mask_resolution=50, save_plots=False
+        )
+        for region in ("fluidRegion", "neutroRegion"):
+            axis = Figure().subplots()
+            view.add_mesh_edges(axis, region)
+            edges = np.asarray(axis.collections[0].get_segments())
+            # The wedge projects to 8,828 vertices and 8,595 cells.
+            # Euler's formula gives E = V + cells - 1 for this connected mesh.
+            assert edges.shape == (17_423, 2, 2)
+            assert np.isfinite(edges).all()
+            assert len(np.unique(edges.reshape(-1, 2), axis=0)) == 8_828
+
+
+@pytest.fixture(scope="module")
+def paper_model(tmp_path_factory, paper_manager):
+    """Read all 200 snapshots once and share one rank-16 fit across the checks."""
     training_ids = [
         f"{case}/{time}" for case in (4, 1, 5, 6, 9, 8, 3) for time in range(1, 21)
     ]
-    train, test = manager.create_split(training_snapshot_ids=training_ids)
+    train, test = paper_manager.create_split(training_snapshot_ids=training_ids)
     assert {s["snapshot_id"] for s in test} == {
         f"{case}/{time}" for case in (2, 7, 10) for time in range(1, 21)
     }
@@ -70,12 +100,25 @@ def test_mean_global_interpolation_error(paper_model, rank, reference):
     """Compute the volume-weighted relative error per snapshot before averaging."""
     _, model, testing = paper_model
     truth = testing["matrix"]
-    prediction = model.reconstruct(testing, rank=rank)["matrix"]
+    result = model.reconstruct(testing, rank=rank)
+    prediction = result["matrix"]
     weights = testing["volume_weights"][:, None]
     error_squared = np.sum(weights * (truth - prediction) ** 2, axis=0)
     norm_squared = np.sum(weights * truth**2, axis=0)
     mean_error = np.mean(np.sqrt(error_squared / norm_squared))
     assert mean_error == pytest.approx(reference, rel=1e-6)
+
+    analysis = GEIMErrorAnalysis(testing, model.model_path)
+    report = analysis.reconstruction_errors(result)
+    np.testing.assert_allclose(report["global"]["relative"], np.sqrt(error_squared / norm_squared))
+
+
+def test_projection_error_matches_paper_reference(paper_model):
+    """The best weighted rank-16 fit provides a lower bound on interpolation error."""
+    _, model, testing = paper_model
+    analyzer = GEIMErrorAnalysis(testing, model.model_path)
+    projection = analyzer.projection_errors(16)
+    assert projection["global"]["relative_stats"]["mean"] == pytest.approx(1.255951e-4, rel=1e-6)
 
 
 def test_theoretical_noise_intercepts(paper_model):
