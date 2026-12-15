@@ -1,4 +1,4 @@
-# SensorFOAM
+# SensorFOAM: Sensor Selection and Data Assimilation in OpenFOAM
 
 SensorFOAM turns OpenFOAM snapshots into matrices, learns reduced models and
 reconstructs fields from sparse measurements. It reads the original cases
